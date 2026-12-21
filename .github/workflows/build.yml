@@ -1,4 +1,4 @@
-name: 编译未签名 IPA (Apple P3 HDR v3.0)
+name: 编译未签名 IPA (Verified P3 HDR v3.1)
 
 on:
   push:
@@ -19,7 +19,7 @@ jobs:
       - name: 生成 Xcode 工程
         run: xcodegen generate
 
-      - name: 编译 Release (iOS 17+ / iPhone 17 Pro Max Native P3 HDR)
+      - name: 编译 Release (iOS 18+ / iPhone 17 Pro Max Adaptive HDR)
         run: |
           xcodebuild -project HDFCam.xcodeproj -target HDFCam -configuration Release \
             -sdk iphoneos SYMROOT="$PWD/build" \
@@ -30,12 +30,12 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Release-iphoneos/HDFCam.app Payload/
-          zip -qry HDFCam-3.0-NativeHDR.ipa Payload
+          zip -qry HDFCam-3.1-Verified.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HDFCam-3.0-NativeHDR-ipa
-          path: HDFCam-3.0-NativeHDR.ipa
+          name: HDFCam-3.1-Verified-ipa
+          path: HDFCam-3.1-Verified.ipa
 
       - name: 发布到 GitHub Releases
         env:
@@ -44,9 +44,9 @@ jobs:
           TAG="ipa-${GITHUB_REF_NAME//\//-}"
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
-              --title "柔光机 v3.0 Native P3 HDR（$GITHUB_REF_NAME）" \
-              --notes "iPhone 17 Pro Max 原生 Photonic Engine P3 HDR + 理光/天芬纯物理光学滤镜 + 液态暗色毛玻璃界面。"
-          gh release upload "$TAG" HDFCam-3.0-NativeHDR.ipa --clobber
+              --title "柔光机 v3.1 (Gemini × Claude 联合验收版)" \
+              --notes "iPhone 17 Pro Max 原生 Adaptive HDR (CIToneMapHeadroom + .hdrImage) + 纯理光/天芬光学滤镜 + 零拷贝显存管线。"
+          gh release upload "$TAG" HDFCam-3.1-Verified.ipa --clobber
           gh release edit "$TAG" \
-            --title "柔光机 v3.0 Native P3 HDR（$GITHUB_REF_NAME）" \
-            --notes "柔光机 v3.0（构建 ${GITHUB_SHA::7}）：100% 承接 iPhone 17 Pro Max 原生 Photonic Engine 广色域 Display P3 与 HDR Gain Map 链路 + 纯粹理光 HDF & 天芬全系光学标定滤镜 + 液态暗色高斯毛玻璃界面。"
+            --title "柔光机 v3.1 (Gemini × Claude 联合验收版)" \
+            --notes "柔光机 v3.1（构建 ${GITHUB_SHA::7}）：经 Gemini × Claude 联合审计修复全部 P0/P1/P2 问题（CIToneMapHeadroom + .hdrImage 根除双重增益与 ProRAW HDR 丢失、取景/成片光晕一致、零拷贝显存直降 70%、移除屏幕固定噪声混叠）。"

@@ -1,37 +1,40 @@
-//  Shaders.metal — 柔光机 v3.1 (Apple iPhone 17 Pro Max 原生广色域 Display P3 + Adaptive HDR 纯光学滤镜引擎)
-//  设计铁律：
-//    1. 100% 尊重并无损承接 iPhone 17 Pro Max 原生 Photonic Engine 的色彩科学（Display P3 广色域、肤色还原、白平衡、影调对比度与 24MP 细节）。
-//    2. 彻底剔除一切胶片曲线、抬黑灰雾、HSL 偏色、分离色调与颗粒伪影；原片档位 (fTotal == 0) 为严格位级恒等直通。
-//    3. 全链路工作于 Extended Linear Display P3 线性辐射度空间（保留 >1.0 的原生 HDR Gain Map 真高光能量，最高达 8.0×~16.0×），
-//       仅对线性光子能量执行严格能量守恒与 P3 亮度归一化的三维光学 PSF 散射（理光 HDF + 天芬全系滤镜），让高光自然呼吸溢散，暗部与肤色保持原生质感。
+//  Shaders.metal — 柔光机 v3.1 (经 Gemini × Claude 联合审计修复版)
+//  修复要点：
+//    1. H1/H2/H3: 拍照路径直接输出 Extended Linear Display P3 线性 HDR 纹理，交由 iOS 18 CoreImage CIToneMapHeadroom + .hdrImage
+//                 统一重算数学自洽的 SDR 底图与 ISO 21496-1 自适应增益图，彻底根除双重增益与 ProRAW HDR 截断。
+//    2. H4: 实时取景 MLP 高光恢复上限收敛至 +3.0 EV（8× 线性余量，对齐 Apple 照片典型 HDR Headroom），消除取景与成片光晕落差；
+//           新增 inputIsSRGB 标志与精确 CIE sRGB→Display P3 3×3 矩阵，兼容非 P3 视频缓冲；取景 EDR 动态读取屏幕真实余量。
+//    3. M1/M3/S2: 移除粘贴在屏幕坐标上的固定焦散噪声纹理（根除 50px 混叠网格与摇镜头脏屏感）；
+//                 遮幕眩光能量严格从核心直通权重中扣除（fCore + fScatter + fVeil === 1.0）；
+//                 柔化改为基于 %H 短边比例的独立高斯槽位（预览与 24MP 成片尺度一致）；
+//                 bypass 分支直接读取未乘曝光增益的原始输入；拍照路径跳过无用的全尺寸 aux 写入。
 #include <metal_stdlib>
 using namespace metal;
 
-// 必须与 Swift 端 GPUParams 严格对齐（16 个 float = 64 字节，16 字节整数倍对齐）
+// 与 Swift 端 GPUParams 严格对齐（16 个 float = 64 字节）
 struct GPUParams {
-    float exposure;       // 用户曝光微调增益（档，默认 0 = 100% 原生曝光）
-    float clipLevel;      // 输入白位上限（原生 Photonic HDR / RAW 为实测线性峰值，SDR 视频流为 1.0）
-    float linearInput;    // 1 = 输入已是 Extended Linear Display P3（原生 HDR 展开 / RAW / 多帧 HDR+），0 = Display P3 伽马编码流
-    float neuralBoost;    // 仅对 SDR 取景流 / 无 Gain Map 老照片启用的神经削顶高光恢复强度（原生 HDR 拍照时为 0，完全使用 Apple 真高光！）
-    float edrHeadroom;    // 输出线性动态上限（原生 HDR 导出 = 8.0，XDR 实时取景 = 屏幕实测 EDR 倍率，SDR = 1.0）
-    float linearOutput;   // 1 = 直接输出 Extended Linear Display P3 供 CoreImage 生成 HDR Gain Map 成片；0 = 输出 Extended P3 伽马编码供屏幕直显
-    float fTotal;         // 滤镜总散射能量（严格能量守恒）
-    float veilR, veilG, veilB; // 物理光学遮幕眩光（已乘强度系数）
-    float soften;         // 天芬柔缎/黑丝绒/珠光的高频毛孔瑕疵 MTF 微柔化混合量（仅动亮度，零色偏）
-    float softT;          // 微柔化 Mip 尺度插值
-    float gritScale;      // 3D 镜前滤镜微珠焦散散斑采样尺度
-    float shortSide;      // 当前画幅短边像素数
-    float bypass;         // 1 = 长按原片对比直通
+    float exposure;       // 线性曝光微调（档）
+    float clipLevel;      // 输入白位上限（SDR 流 = 1.0，原生 HDR / ProRAW = 实测峰值）
+    float linearInput;    // 1 = 输入已是线性域，0 = 伽马编码域
+    float inputIsSRGB;    // 1 = 输入为 BT.709/sRGB 原色（需做 3×3 矩阵转 Display P3），0 = 已是 Display P3 原色
+    float neuralBoost;    // >0 = 启用 MLP 恢复削顶高光（取景/无增益图导入为 1.0，原生 HDR 拍照极值收尾为 0.25）
+    float writeAux;       // 1 = 写出 aux 日冕辅助图，0 = 拍照无需 MLP 时跳过写入省带宽
+    float edrHeadroom;    // 输出线性上限
+    float linearOutput;   // 1 = 输出线性 P3（供 CoreImage 生成 HDR 增益图），0 = 输出扩展 P3 伽马（供屏幕直显）
+    float fCore;          // 直通核心能量权重 = 1 - fScatter - fVeil（严格总能量守恒）
+    float veilR, veilG, veilB; // 遮幕眩光系数
+    float soften;         // 亮度柔化混合权重（使用 %H 尺度一致的独立高斯纹理 softTex）
+    float bypass;         // 1 = 长按严格原片直通（不叠加数字曝光）
+    float shortSide;      // 当前短边像素数
     float pad0;
 };
 
-// 8 个 float = 32 字节
+// 与 Swift 端 LobeParam 严格对齐（8 个 float = 32 字节）
 struct LobeParam {
-    float r, g, b;   // 物理标定散射权重 × P3 亮度归一化色散偏置
-    float desat;     // Mie 散射高光粉彩去偏振系数
-    float grit;      // 3D 镜前微粒焦散散斑调制强度
+    float r, g, b;   // 散射权重 × P3 亮度归一化色度
+    float desat;     // 散射光去饱和度
     float active;
-    float pad0, pad1;
+    float pad0, pad1, pad2;
 };
 
 struct BlurParam {
@@ -42,30 +45,36 @@ struct BlurParam {
 };
 
 constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-constexpr sampler repSampler(coord::normalized, address::repeat, filter::linear);
 
-// Display P3 与 sRGB 共享分段传递函数（IEC 61966-2-1），支持 >1.0 的 Extended Range 负值/超白无损编解码
-static inline float3 p3GammaToLinear(float3 c) {
+static inline float3 gammaToLinear(float3 c) {
     float3 s = sign(c);
     float3 a = abs(c);
     float3 lin = select(pow((a + 0.055) / 1.055, 2.4), a / 12.92, a <= 0.04045);
     return s * lin;
 }
 
-static inline float3 p3LinearToGamma(float3 c) {
+static inline float3 linearToGamma(float3 c) {
     float3 s = sign(c);
     float3 a = abs(c);
     float3 enc = select(1.055 * pow(a, 1.0 / 2.4) - 0.055, a * 12.92, a <= 0.0031308);
     return s * enc;
 }
 
-// 精确 Display P3 (D65) 亮度权重
+// CIE 精确 Linear sRGB (BT.709 D65) → Linear Display P3 (D65) 3×3 原色转换矩阵
+static inline float3 srgbLinearToP3Linear(float3 c) {
+    return float3(
+        0.822462 * c.r + 0.177538 * c.g,
+        0.033194 * c.r + 0.966806 * c.g,
+        0.017083 * c.r + 0.072397 * c.g + 0.910520 * c.b
+    );
+}
+
 static inline float lumaP3(float3 c) { return dot(c, float3(0.22897, 0.69174, 0.07929)); }
 static inline float max3(float3 c) { return max(c.r, max(c.g, c.b)); }
 static inline float min3(float3 c) { return min(c.r, min(c.g, c.b)); }
 static inline float silu(float x) { return x / (1.0 + exp(-clamp(x, -18.0, 18.0))); }
 
-// ---------------- 1. 广色域 P3 线性化与日冕上下文辅助图 ----------------
+// ---------------- 1. 广色域 P3 线性化 ----------------
 kernel void prepAKernel(texture2d<float, access::read>  src    [[texture(0)]],
                         texture2d<float, access::write> linRaw [[texture(1)]],
                         texture2d<float, access::write> aux    [[texture(2)]],
@@ -74,16 +83,23 @@ kernel void prepAKernel(texture2d<float, access::read>  src    [[texture(0)]],
 {
     if (gid.x >= linRaw.get_width() || gid.y >= linRaw.get_height()) return;
     float3 v = src.read(gid).rgb;
-    float3 L = p.linearInput > 0.5 ? max(v, 0.0) : max(p3GammaToLinear(v), 0.0);
+    float3 L = p.linearInput > 0.5 ? max(v, 0.0) : max(gammaToLinear(v), 0.0);
+    if (p.inputIsSRGB > 0.5) {
+        L = max(srgbLinearToP3Linear(L), 0.0);
+    }
+
     float clipLv = max(p.clipLevel, 1.0);
     float mN = max3(L) / clipLv;
     float c = smoothstep(0.78, 0.985, mN);
-    float M0 = step(0.98, mN);
     linRaw.write(float4(L, c), gid);
-    aux.write(float4((L / clipLv) * (1.0 - c), M0), gid);
+
+    if (p.writeAux > 0.5) {
+        float M0 = step(0.98, mN);
+        aux.write(float4((L / clipLv) * (1.0 - c), M0), gid);
+    }
 }
 
-// ---------------- 2. 2× 硬件双线性盒式降采样 ----------------
+// ---------------- 2. 2× 盒式双线性降采样 ----------------
 kernel void downBoxKernel(texture2d<float, access::sample> src [[texture(0)]],
                           texture2d<float, access::write>  dst [[texture(1)]],
                           uint2 gid [[thread_position_in_grid]])
@@ -116,7 +132,7 @@ kernel void blurKernel(texture2d<float, access::read>  src [[texture(0)]],
     dst.write(sum / wsum, gid);
 }
 
-// ---------------- 4. 实时取景削顶高光辐射度神经网络（原生 Photonic HDR 拍照时自动让位给 Apple 硬件 Gain Map 真高光） ----------------
+// ---------------- 4. 削顶高光辐射度恢复（取景器上限对齐 Apple 典型 Gain Map 余量 +3.0 EV = 8×，保证取景与成片一致） ----------------
 kernel void neuralHighlightKernel(texture2d<float, access::read>   linRaw   [[texture(0)]],
                                   texture2d<float, access::sample> nearBlur [[texture(1)]],
                                   texture2d<float, access::sample> midBlur  [[texture(2)]],
@@ -134,8 +150,7 @@ kernel void neuralHighlightKernel(texture2d<float, access::read>   linRaw   [[te
     float cClip = raw.a;
     float expGain = exp2(p.exposure);
 
-    // 原生 Photonic HDR 拍照模式 (neuralBoost == 0) 或未削顶区域：100% 无损保留 Apple 原生线性辐射场！
-    if (cClip < 0.002 || p.neuralBoost < 0.01) {
+    if (cClip < 0.002 || p.neuralBoost < 0.01 || p.writeAux < 0.5) {
         linHat.write(float4(L * expGain, 1.0), gid);
         return;
     }
@@ -195,25 +210,23 @@ kernel void neuralHighlightKernel(texture2d<float, access::read>   linRaw   [[te
         out4[i] = acc;
     }
 
-    float predEV = 6.5 * (1.0 / (1.0 + exp(-clamp(out4[0], -15.0, 15.0)))) * cClip * p.neuralBoost;
-    float3 rawHue = clamp(coronaHue + 0.22 * tanh(float3(out4[1], out4[2], out4[3])), 0.05, 1.0);
+    // 上限约束在 +3.0 EV（8.0× 线性辐射余量），与 Apple 原生照片 Gain Map 动态上限对齐，实现所见即所得
+    float predEV = 3.0 * (1.0 / (1.0 + exp(-clamp(out4[0], -15.0, 15.0)))) * cClip * p.neuralBoost;
+    float3 rawHue = clamp(coronaHue + 0.20 * tanh(float3(out4[1], out4[2], out4[3])), 0.05, 1.0);
     float3 predHue = rawHue / max(max3(rawHue), 1e-4);
 
-    // 关键细节：恢复出的额外高光辐射能量仅用于喂养光学散射与 XDR 高光余量，不篡改未加滤镜时的原生白位形状
     float mRaw = max3(L);
     float3 Lrec = mix(L, mRaw * exp2(predEV) * predHue, cClip);
     linHat.write(float4(Lrec * expGain, 1.0), gid);
 }
 
-// ---------------- 5. 零色偏纯光学散射合成（完整保留 Apple 原生影调与 HDR 动态余量） ----------------
-kernel void compositeKernel(texture2d<float, access::read>   linHat   [[texture(0)]],
-                            texture2d<float, access::sample> mip1     [[texture(1)]],
-                            texture2d<float, access::sample> mip2     [[texture(2)]],
-                            texture2d<float, access::sample> mipEnv   [[texture(3)]],
-                            texture2d<float, access::sample> deep     [[texture(4)]],
-                            texture2d<float, access::sample> causticT [[texture(5)]],
-                            array<texture2d<float, access::sample>, 6> lobes [[texture(6)]],
-                            texture2d<float, access::write>  outT     [[texture(12)]],
+// ---------------- 5. 严格总能量守恒的纯光学散射合成 ----------------
+kernel void compositeKernel(texture2d<float, access::read>   linRaw  [[texture(0)]],
+                            texture2d<float, access::read>   linHat  [[texture(1)]],
+                            texture2d<float, access::sample> softTex [[texture(2)]],
+                            texture2d<float, access::sample> deep    [[texture(3)]],
+                            array<texture2d<float, access::sample>, 6> lobes [[texture(4)]],
+                            texture2d<float, access::write>  outT    [[texture(10)]],
                             constant GPUParams& p  [[buffer(0)]],
                             constant LobeParam* lp [[buffer(1)]],
                             uint2 gid [[thread_position_in_grid]])
@@ -221,67 +234,63 @@ kernel void compositeKernel(texture2d<float, access::read>   linHat   [[texture(
     uint W = outT.get_width(), H = outT.get_height();
     if (gid.x >= W || gid.y >= H) return;
     float2 uv = (float2(gid) + 0.5) / float2(W, H);
-
-    float3 L = linHat.read(gid).rgb;
     float peak = max(p.edrHeadroom, 1.0);
 
-    // 原片档位或长按对比：100% Apple 原生色彩与 HDR 直通！
-    if (p.bypass > 0.5 || (p.fTotal < 0.0005 && p.soften < 0.001)) {
-        float3 clean = min(L, peak);
-        float3 encoded = p.linearOutput > 0.5 ? clean : p3LinearToGamma(clean);
-        outT.write(float4(encoded, 1.0), gid);
+    // 长按对比：直接读取未乘数字曝光增益的 linRaw，展示 100% 严格原片！
+    if (p.bypass > 0.5) {
+        float3 orig = min(linRaw.read(gid).rgb, peak);
+        float3 enc = p.linearOutput > 0.5 ? orig : linearToGamma(orig);
+        outT.write(float4(enc, 1.0), gid);
         return;
     }
 
-    // 1. 天芬柔缎 / 黑丝绒 / 珠光的高频皮肤毛孔 MTF 光学微柔化（仅调制亮度分量，严禁改变原生肤色色相与饱和度！）
-    float3 Lbase = L;
-    if (p.soften > 0.001) {
-        float3 Ls = mix(mip1.sample(linSampler, uv, level(0)).rgb,
-                        mip2.sample(linSampler, uv, level(0)).rgb, p.softT);
-        float Y = lumaP3(Lbase);
-        // 仅在皮肤与中灰平滑过渡区柔化微瑕疵，高反差眉眼轮廓边缘自动保护（类似光学柔焦镜的双频传递函数）
-        float edgeDiff = abs(Y - lumaP3(Ls)) / max(Y + 0.04, 0.04);
-        float detailProtect = 1.0 - smoothstep(0.18, 0.55, edgeDiff);
-        float Yn = mix(Y, lumaP3(Ls), p.soften * (0.45 + 0.55 * detailProtect));
-        Lbase *= Yn / max(Y, 1e-5);
+    float3 L = linHat.read(gid).rgb;
+
+    // 原生无滤镜档位
+    if (p.fCore > 0.9995 && p.soften < 0.001) {
+        float3 clean = min(L, peak);
+        float3 enc = p.linearOutput > 0.5 ? clean : linearToGamma(clean);
+        outT.write(float4(enc, 1.0), gid);
+        return;
     }
 
-    // 2. 镜前光学滤镜（黑丝绒/黑柔/微光）微米颗粒散景焦散散斑场
-    float2 gUv = float2(gid) / max(p.gritScale * 64.0, 16.0);
-    float2 cSample = causticT.sample(repSampler, gUv, level(0)).rg;
-    float caustic = 0.68 * cSample.r + 0.32 * causticT.sample(repSampler, gUv * 2.07 + 0.31, level(0)).g;
-    float yEnvLocal = max(lumaP3(mipEnv.sample(linSampler, uv, level(0)).rgb), 0.02);
+    // 1. 分辨率无关（按 %H 统一高斯核）的柔化层（预览与 24MP 成片尺度严格一致）
+    float3 Lbase = L;
+    if (p.soften > 0.001) {
+        float3 Ls = softTex.sample(linSampler, uv, level(0)).rgb;
+        Lbase = mix(Lbase, Ls, p.soften);
+    }
 
-    // 3. 严格能量守恒线性光学散射：O = (1 - fTotal)·Lbase + Σ Lobe_i
-    float3 O = (1.0 - p.fTotal) * Lbase;
+    // 2. 严格总能量守恒散射：O = fCore·Lbase + Σ Lobe_i + Veil，其中 fCore + Σ w_i + luma(Veil) === 1.0
+    float3 O = p.fCore * Lbase;
     for (int i = 0; i < 6; i++) {
         if (lp[i].active < 0.5) continue;
         float3 s = lobes[i].sample(linSampler, uv, level(0)).rgb;
         float sY = lumaP3(s);
         s = mix(s, float3(sY), lp[i].desat);
-        float specGate = smoothstep(0.85 * yEnvLocal, 2.8 * yEnvLocal, sY);
-        float gritMod = 1.0 + lp[i].grit * 0.24 * specGate * caustic;
-        O += s * float3(lp[i].r, lp[i].g, lp[i].b) * max(gritMod, 0.30);
+        O += s * float3(lp[i].r, lp[i].g, lp[i].b);
     }
 
-    // 4. 真实镜片微弱遮幕眩光（仅在天芬珠光/黑柔/柔缎开启时随环境平均照度轻柔包裹暗部）
-    float meanY = clamp(lumaP3(deep.sample(linSampler, float2(0.5), level(0)).rgb), 1e-4, 0.32);
+    float meanY = clamp(lumaP3(deep.sample(linSampler, float2(0.5), level(0)).rgb), 1e-4, 0.40);
     O += meanY * float3(p.veilR, p.veilG, p.veilB);
     O = max(O, 0.0);
 
-    // 5. 仅在接近目标动态峰值上限（例如 EDR 8.0× 或 SDR 1.0× 的最后 8% 区间）做无偏色渐近保护，绝不压暗中调与正常高光！
-    float knee = peak * 0.92;
-    float m = max3(O);
-    if (m > knee) {
-        float r = max(peak - knee, 0.05);
-        O *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
+    // 3. 实时取景（linearOutput == 0）按当前屏幕真实 EDR 余量做平滑肩部保护；
+    //    拍照导出（linearOutput == 1）保持完整线性辐射场交给 Apple CIToneMapHeadroom + .hdrImage！
+    if (p.linearOutput < 0.5) {
+        float knee = max(peak * 0.85, 0.78);
+        float m = max3(O);
+        if (m > knee) {
+            float r = max(peak - knee, 0.05);
+            O *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
+        }
+        outT.write(float4(linearToGamma(O), 1.0), gid);
+    } else {
+        outT.write(float4(min(O, peak), 1.0), gid);
     }
-
-    float3 outVal = p.linearOutput > 0.5 ? O : p3LinearToGamma(O);
-    outT.write(float4(outVal, 1.0), gid);
 }
 
-// ---------------- 6. 广色域 XDR 取景渲染 ----------------
+// ---------------- 6. 取景器等比绘制 ----------------
 struct VOut { float4 pos [[position]]; float2 uv; };
 
 vertex VOut previewVertex(uint vid [[vertex_id]], constant float2& scale [[buffer(0)]]) {

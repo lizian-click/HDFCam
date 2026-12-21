@@ -1,16 +1,16 @@
 import SwiftUI
 import PhotosUI
 
-// MARK: - 液态暗色毛玻璃光影材质系统（复刻高阶高斯模糊 + 顶部掠射镜面高光描边 + 深邃曜石影调）
+// MARK: - 液态暗色毛玻璃光影材质系统
 
 private enum GlassTheme {
-    static let canvas       = Color(red: 0.031, green: 0.033, blue: 0.041) // #08080A 深曜石黑底
+    static let canvas       = Color(red: 0.031, green: 0.033, blue: 0.041)
     static let glassFill    = Color(red: 0.092, green: 0.096, blue: 0.114).opacity(0.64)
     static let sheetFill    = Color(red: 0.068, green: 0.072, blue: 0.086).opacity(0.84)
     static let innerPill    = Color.white.opacity(0.13)
     static let textPrimary  = Color(red: 0.955, green: 0.960, blue: 0.972)
     static let textMuted    = Color(red: 0.545, green: 0.558, blue: 0.598)
-    static let amberDot     = Color(red: 0.950, green: 0.665, blue: 0.220) // 克制的微琥珀指示点
+    static let amberDot     = Color(red: 0.950, green: 0.665, blue: 0.220)
 
     static let rimGradient = LinearGradient(
         stops: [
@@ -91,7 +91,6 @@ struct ContentView: View {
         ZStack {
             GlassTheme.canvas.ignoresSafeArea()
 
-            // 背景环境柔光晕染层：让顶栏与底栏的高斯毛玻璃透出深邃细腻的环境光影层次
             GeometryReader { geo in
                 ZStack {
                     Circle()
@@ -158,22 +157,22 @@ struct ContentView: View {
             let isRaw = item.supportedContentTypes.contains {
                 $0.identifier.lowercased().contains("raw") || $0.identifier.lowercased().contains("dng")
             }
-            item.loadTransferable(type: Data.self) { result in
+            item.loadTransferable(type: ImportedPhotoPayload.self) { result in
                 DispatchQueue.main.async {
                     self.pickerItem = nil
-                    if case .success(let data?) = result {
-                        camera.loadImportedPhotoData(data, isRawDNG: isRaw)
+                    if case .success(let payload?) = result {
+                        camera.loadImportedPhotoData(payload.data, isRawDNG: isRaw)
                     }
                 }
             }
         }
     }
 
-    // MARK: - 1. 顶栏悬浮毛玻璃胶囊（左圆钮 + 光学铭牌 + 右组合状态胶囊）
-
-    private var effectiveApertureText: String {
-        let f = camera.look.virtualAperture > 0.5 ? camera.look.virtualAperture : camera.activeLensFNumber
-        return String(format: "f/%.1f", f)
+    private var apertureBadgeText: String {
+        if camera.selectedKind.isRicoh {
+            return String(format: "GR f/%.1f", camera.look.grAperture)
+        }
+        return String(format: "f/%.2f", camera.activeLensFNumber)
     }
 
     private var topFloatingBar: some View {
@@ -213,25 +212,20 @@ struct ContentView: View {
 
             Spacer(minLength: 4)
 
-            // 右侧三联液态毛玻璃胶囊（复刻参考图右上角胶囊结构与微琥珀圆点）
             HStack(spacing: 0) {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    let all = CaptureEngineMode.allCases
-                    if let idx = all.firstIndex(of: camera.engineMode) {
-                        var next = all[(idx + 1) % all.count]
-                        if next == .proRAW && !camera.rawSupported {
-                            next = .photonicHDR
-                        }
-                        camera.engineMode = next
+                    if camera.engineMode == .photonicHDR && camera.rawSupported {
+                        camera.engineMode = .proRAW
+                    } else {
+                        camera.engineMode = .photonicHDR
                     }
                 } label: {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(GlassTheme.amberDot)
                             .frame(width: 5, height: 5)
-                        Text(camera.engineMode == .photonicHDR ? "HDR" :
-                             (camera.engineMode == .multiHDR ? "HDR+" : "RAW"))
+                        Text(camera.engineMode == .photonicHDR ? "HDR" : "RAW")
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .foregroundStyle(GlassTheme.textPrimary)
                     }
@@ -265,9 +259,9 @@ struct ContentView: View {
                         showOpticalBench = true
                     }
                 } label: {
-                    Text(effectiveApertureText)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(camera.look.virtualAperture > 0.5 ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                    Text(apertureBadgeText)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(camera.selectedKind.isRicoh ? GlassTheme.textPrimary : GlassTheme.textMuted)
                         .padding(.leading, 8)
                         .padding(.trailing, 12)
                         .frame(height: 38)
@@ -276,8 +270,6 @@ struct ContentView: View {
             .modifier(LiquidGlassCapsuleModifier())
         }
     }
-
-    // MARK: - 2. 广色域 XDR 光学取景窗（内嵌高光微描边 + 渐进高斯边缘羽化 + 悬浮物理焦段胶囊）
 
     private var viewfinderStage: some View {
         let frameShape = RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -296,13 +288,12 @@ struct ContentView: View {
                         }
                     }
 
-                    // 顶部与底部极轻微渐进暗角过渡，衬托悬浮玻璃质感，绝不遮挡画面主体
                     VStack {
-                        LinearGradient(colors: [.black.opacity(0.24), .clear], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 36)
+                        LinearGradient(colors: [.black.opacity(0.22), .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 34)
                         Spacer()
-                        LinearGradient(colors: [.clear, .black.opacity(0.32)], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 58)
+                        LinearGradient(colors: [.clear, .black.opacity(0.30)], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 56)
                     }
                     .allowsHitTesting(false)
 
@@ -330,10 +321,9 @@ struct ContentView: View {
                 frameShape.fill(Color.black.opacity(0.55)).allowsHitTesting(false)
             }
 
-            // 长按原图直通提示胶囊
             if camera.isBypassing {
                 VStack {
-                    Text("原生无滤镜直通")
+                    Text("严格原片直通")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(GlassTheme.textPrimary)
                         .padding(.horizontal, 14)
@@ -363,11 +353,10 @@ struct ContentView: View {
                     .modifier(LiquidGlassCapsuleModifier(cornerRadius: 16))
             }
 
-            // 取景框内底部悬浮物理镜头切换胶囊（胶囊套胶囊结构）
             VStack {
                 Spacer()
                 if camera.isEditingImport {
-                    Text("长按画面对比原图 · 点快门保存 P3 HDR")
+                    Text("长按画面对比严格原片 · 点快门保存 P3 HDR")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(GlassTheme.textMuted)
                         .padding(.horizontal, 14)
@@ -409,8 +398,6 @@ struct ContentView: View {
             }
         }
     }
-
-    // MARK: - 3. 纯理光 & 天芬光学滤镜胶囊舱（胶囊套胶囊流体高亮，复刻参考图底部导航舱）
 
     private var filterPillDock: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -454,12 +441,9 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 4. 悬浮液态毛玻璃精密调参胶囊（复刻参考图底部带右侧纯白圆钮的悬浮输入舱）
-
     private var floatingSculptedSliderBar: some View {
         HStack(spacing: 12) {
             if camera.selectedKind == .native {
-                // 原片模式下直接控制硬件 EV 曝光补偿
                 Image(systemName: "plusminus.circle")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(GlassTheme.textMuted)
@@ -472,7 +456,6 @@ struct ContentView: View {
                     .foregroundStyle(GlassTheme.textMuted)
                     .frame(width: 58, alignment: .trailing)
             } else {
-                // 滤镜模式下直接丝滑调节当前理光 / 天芬滤镜档位
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     camera.selectFilter(camera.selectedKind)
@@ -498,7 +481,6 @@ struct ContentView: View {
                     .frame(minWidth: 74, alignment: .trailing)
             }
 
-            // 右侧高对比纯白圆钮（复刻参考图输入舱最右侧纯白高光圆钮，点按打开完整光学叠装台）
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
@@ -522,11 +504,8 @@ struct ContentView: View {
         .modifier(LiquidGlassCapsuleModifier())
     }
 
-    // MARK: - 5. 底部快门控制舱
-
     private var bottomShutterDock: some View {
         HStack {
-            // 左：存原图开关（带克制的微琥珀指示点）
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 camera.saveOriginal.toggle()
@@ -549,7 +528,6 @@ struct ContentView: View {
 
             Spacer()
 
-            // 中：双层液态毛玻璃包裹珍珠白雕塑感快门
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 withAnimation(.spring(response: 0.16, dampingFraction: 0.65)) { shutterPressed = true }
@@ -592,7 +570,6 @@ struct ContentView: View {
 
             Spacer()
 
-            // 右：XDR 广色域高动态实时取景开关
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 camera.xdrPreview.toggle()
@@ -615,8 +592,6 @@ struct ContentView: View {
         }
     }
 }
-
-// MARK: - 定制极简毛玻璃轨道滑杆
 
 private struct GlassTrackSlider: View {
     @Binding var value: Float
@@ -664,8 +639,6 @@ private struct GlassTrackSlider: View {
     }
 }
 
-// MARK: - 极简半透玻璃对焦框
-
 private struct FocusReticleView: View {
     var body: some View {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -677,8 +650,6 @@ private struct FocusReticleView: View {
             .frame(width: 62, height: 62)
     }
 }
-
-// MARK: - 纯理光 & 天芬光学滤镜叠装台抽屉（剔除一切胶片与偏色杂项）
 
 private struct OpticalBenchSheet: View {
     @ObservedObject var camera: CameraManager
@@ -704,7 +675,7 @@ private struct OpticalBenchSheet: View {
                     Text("光学滤镜叠装台")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(GlassTheme.textPrimary)
-                    Text("Apple Photonic P3 HDR · 理光 & 天芬标定阵列")
+                    Text("Apple Photonic P3 HDR · 理光 & 天芬光学组")
                         .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(GlassTheme.textMuted)
                 }
@@ -737,8 +708,7 @@ private struct OpticalBenchSheet: View {
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
-                    // 1. Apple 原生采集链路与曝光
-                    benchGroup(title: "APPLE 17 PRO MAX 原生链路") {
+                    benchGroup(title: "APPLE 17 PRO MAX 线性色彩链路") {
                         HStack(spacing: 6) {
                             ForEach(CaptureEngineMode.allCases) { mode in
                                 if mode != .proRAW || camera.rawSupported {
@@ -774,20 +744,18 @@ private struct OpticalBenchSheet: View {
                         }
                     }
 
-                    // 2. 理光 RICOH GR IV HDF 三维光阑组
-                    benchGroup(title: "RICOH 理光内置光学组") {
+                    benchGroup(title: "RICOH 理光 HDF 光学组") {
                         benchSlider("GR IV HDF 强度", $camera.look.hdf, 0...1.35) {
                             $0 < 0.02 ? "关" : String(format: "%.2f", $0)
                         }
-                        benchSlider("3D 光瞳等效光圈", $camera.look.virtualAperture, 0...11.0) {
-                            $0 < 1.2 ? String(format: "跟随镜头 f/%.2f", camera.activeLensFNumber) : String(format: "f/%.1f", $0)
+                        benchSlider("虚拟 GR 光阑光圈", $camera.look.grAperture, 2.0...11.0) {
+                            String(format: "f/%.1f", $0)
                         }
-                        benchSlider("HDF 远场大气宽晕", $camera.look.hdfWide, 0...1.0) {
-                            $0 < 0.02 ? "标准窄日冕" : String(format: "+%.2f", $0)
+                        benchSlider("HDF 圆顶折射宽晕", $camera.look.hdfWide, 0...1.0) {
+                            $0 < 0.02 ? "默认关（实拍校准）" : String(format: "+%.2f", $0)
                         }
                     }
 
-                    // 3. 天芬 TIFFEN 镜前电影柔光镜组（支持自由叠片组合）
                     benchGroup(title: "TIFFEN 天芬电影滤镜组（支持混叠）") {
                         benchSlider("黑丝绒 Black Satin", $camera.look.blackSatin, 0...4.0) { tiffenGrade($0) }
                         benchSlider("珠光 Pearlescent", $camera.look.pearl, 0...4.0) { tiffenGrade($0) }
