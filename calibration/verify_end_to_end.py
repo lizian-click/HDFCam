@@ -5,7 +5,7 @@ import os
 import re
 import glob
 
-PROJ_DIR = r"C:\Users\Click\.gemini\antigravity\scratch\HDFCam"
+PROJ_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def parse_metal_floats(src, struct_name):
@@ -50,8 +50,11 @@ def main():
     print(f"[PASS] LobeParam bit-exact match: {len(m_lobe)} floats (32 bytes)")
 
     assert "toneMapHeadroom" in cam_swift and ".hdrImage" in cam_swift, "Missing WWDC24 CIToneMapHeadroom + .hdrImage!"
+    assert "CIRenderDestination" in cam_swift and "dest.isFlipped = true" in cam_swift, "Missing explicit CIRenderDestination isFlipped!"
+    assert "potentialEDRHeadroom" in cam_swift, "Missing potentialEDRHeadroom deadlock guard!"
+    assert "kCGImagePropertyMakerAppleDictionary" in cam_swift, "Missing MakerApple metadata strip!"
     assert "diffuseGainMap" not in cam_swift, "Legacy non-physical diffuseGainMap still present!"
-    print("[PASS] WWDC24 CIToneMapHeadroom + .hdrImage Adaptive HDR pipeline verified.")
+    print("[PASS] WWDC24 CIToneMapHeadroom + .hdrImage + CIRenderDestination + R1-R5 fixes verified.")
 
     for removed in ["HDRPlus.metal", "HDRPlusMerger.swift", "GrainTexture.swift"]:
         assert not os.path.exists(os.path.join(PROJ_DIR, "HDFCam", removed)), f"{removed} should be deleted!"

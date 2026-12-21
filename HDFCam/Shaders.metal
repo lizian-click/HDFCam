@@ -17,7 +17,7 @@ struct GPUParams {
     float clipLevel;      // 输入白位上限（SDR 流 = 1.0，原生 HDR / ProRAW = 实测峰值）
     float linearInput;    // 1 = 输入已是线性域，0 = 伽马编码域
     float inputIsSRGB;    // 1 = 输入为 BT.709/sRGB 原色（需做 3×3 矩阵转 Display P3），0 = 已是 Display P3 原色
-    float neuralBoost;    // >0 = 启用 MLP 恢复削顶高光（取景/无增益图导入为 1.0，原生 HDR 拍照极值收尾为 0.25）
+    float neuralBoost;    // >0 = 启用 MLP 恢复 8-bit 削顶高光（取景为 0.65，无增益图 SDR 导入为 0.75，原生 HDR / ProRAW 拍照为 0）
     float writeAux;       // 1 = 写出 aux 日冕辅助图，0 = 拍照无需 MLP 时跳过写入省带宽
     float edrHeadroom;    // 输出线性上限
     float linearOutput;   // 1 = 输出线性 P3（供 CoreImage 生成 HDR 增益图），0 = 输出扩展 P3 伽马（供屏幕直显）
@@ -220,6 +220,17 @@ kernel void neuralHighlightKernel(texture2d<float, access::read>   linRaw   [[te
     linHat.write(float4(Lrec * expGain, 1.0), gid);
 }
 
+static inline float3 applySoftKnee(float3 v, float peak) {
+    float3 c = max(v, 0.0);
+    float knee = max(peak * 0.85, 0.78);
+    float m = max3(c);
+    if (m > knee) {
+        float r = max(peak - knee, 0.04);
+        c *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
+    }
+    return min(c, peak);
+}
+
 // ---------------- 5. 严格总能量守恒的纯光学散射合成 ----------------
 kernel void compositeKernel(texture2d<float, access::read>   linRaw  [[texture(0)]],
                             texture2d<float, access::read>   linHat  [[texture(1)]],
@@ -236,9 +247,10 @@ kernel void compositeKernel(texture2d<float, access::read>   linRaw  [[texture(0
     float2 uv = (float2(gid) + 0.5) / float2(W, H);
     float peak = max(p.edrHeadroom, 1.0);
 
-    // 长按对比：直接读取未乘数字曝光增益的 linRaw，展示 100% 严格原片！
+    // 长按对比：直接读取未乘数字曝光增益的 linRaw；仅当输入峰值超过当前屏幕余量时做色相保持软膝滚落
     if (p.bypass > 0.5) {
-        float3 orig = min(linRaw.read(gid).rgb, peak);
+        float3 orig = max(linRaw.read(gid).rgb, 0.0);
+        if (p.clipLevel > peak + 0.02) orig = applySoftKnee(orig, peak);
         float3 enc = p.linearOutput > 0.5 ? orig : linearToGamma(orig);
         outT.write(float4(enc, 1.0), gid);
         return;
@@ -248,7 +260,9 @@ kernel void compositeKernel(texture2d<float, access::read>   linRaw  [[texture(0
 
     // 原生无滤镜档位
     if (p.fCore > 0.9995 && p.soften < 0.001) {
-        float3 clean = min(L, peak);
+        float3 clean = max(L, 0.0);
+        float maxIn = p.clipLevel * exp2(max(p.exposure, 0.0));
+        if (maxIn > peak + 0.02) clean = applySoftKnee(clean, peak);
         float3 enc = p.linearOutput > 0.5 ? clean : linearToGamma(clean);
         outT.write(float4(enc, 1.0), gid);
         return;
@@ -271,22 +285,16 @@ kernel void compositeKernel(texture2d<float, access::read>   linRaw  [[texture(0
         O += s * float3(lp[i].r, lp[i].g, lp[i].b);
     }
 
-    float meanY = clamp(lumaP3(deep.sample(linSampler, float2(0.5), level(0)).rgb), 1e-4, 0.40);
+    float meanY = clamp(lumaP3(deep.sample(linSampler, float2(0.5), level(0)).rgb), 1e-4, 1.0);
     O += meanY * float3(p.veilR, p.veilG, p.veilB);
-    O = max(O, 0.0);
+    O = applySoftKnee(O, peak);
 
-    // 3. 实时取景（linearOutput == 0）按当前屏幕真实 EDR 余量做平滑肩部保护；
-    //    拍照导出（linearOutput == 1）保持完整线性辐射场交给 Apple CIToneMapHeadroom + .hdrImage！
+    // 3. 实时取景（linearOutput == 0）输出扩展 P3 伽马；
+    //    拍照导出（linearOutput == 1）输出峰值与 CIToneMapHeadroom.sourceHeadroom 严格一致的线性 P3 辐射场！
     if (p.linearOutput < 0.5) {
-        float knee = max(peak * 0.85, 0.78);
-        float m = max3(O);
-        if (m > knee) {
-            float r = max(peak - knee, 0.05);
-            O *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
-        }
         outT.write(float4(linearToGamma(O), 1.0), gid);
     } else {
-        outT.write(float4(min(O, peak), 1.0), gid);
+        outT.write(float4(O, 1.0), gid);
     }
 }
 

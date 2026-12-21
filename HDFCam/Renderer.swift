@@ -107,7 +107,6 @@ final class Renderer {
     let dummy: MTLTexture
     private let neuralWeightsBuf: MTLBuffer
     private var textureCache: CVMetalTextureCache?
-    private var previewSet: TextureSet?
     private let inFlight = DispatchSemaphore(value: 2) // 双缓冲流水线，稳定高帧率取景
     private var previewSets: [TextureSet?] = [nil, nil]
     private var frameSlotIndex: Int = 0
@@ -288,7 +287,8 @@ final class Renderer {
 
     // MARK: - 实时取景（双缓冲 + 动态屏幕 EDR 余量 + 色彩原色检测）
 
-    func renderPreview(pixelBuffer: CVPixelBuffer, inputIsSRGB: Bool, look: Look, bypass: Bool, edrHeadroom: Float, layer: CAMetalLayer) {
+    func renderPreview(pixelBuffer: CVPixelBuffer, inputIsSRGB: Bool, neuralBoost: Float,
+                       look: Look, bypass: Bool, edrHeadroom: Float, layer: CAMetalLayer) {
         guard let cache = textureCache else { return }
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
@@ -296,7 +296,7 @@ final class Renderer {
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex)
         guard let cvTexture = cvTex, let input = CVMetalTextureGetTexture(cvTexture) else { return }
         renderTextureToLayer(input: input, linearInput: false, inputIsSRGB: inputIsSRGB, clipLevel: 1.0,
-                             neuralBoost: 1.0, look: look, bypass: bypass,
+                             neuralBoost: neuralBoost, look: look, bypass: bypass,
                              edrHeadroom: edrHeadroom, layer: layer, holdRef: cvTexture)
     }
 
@@ -348,10 +348,13 @@ final class Renderer {
         cmd.commit()
     }
 
-    // MARK: - 零 CPU 拷贝的全分辨率 GPU 拍照/导出管线（显存峰值直降 ~70%）
+    // MARK: - 零 CPU 拷贝的全分辨率 GPU 拍照/导出管线
 
     func makeGPUPrivateTexture(width: Int, height: Int) -> MTLTexture? {
-        return TextureSet.makeTex(device, width, height, .rgba16Float)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: max(1, width), height: max(1, height), mipmapped: false)
+        d.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        d.storageMode = .private
+        return device.makeTexture(descriptor: d)
     }
 
     /// 全程在 GPU 私有纹理上完成光学卷积，直接通过 CIImage(mtlTexture:) 零拷贝返回 Extended Linear Display P3 CIImage
@@ -370,7 +373,8 @@ final class Renderer {
 
         guard let cs = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
               let rawCI = CIImage(mtlTexture: set.output, options: [.colorSpace: cs]) else { return nil }
-        // Metal 纹理原点在左上，CoreImage 原点在左下；与输入侧 .oriented(.downMirrored) 配对恢复正向坐标
+        // 输入侧由 CIRenderDestination(isFlipped = true) 保证纹理第 0 行为视觉顶部；
+        // CIImage(mtlTexture:) 默认把第 0 行当作 CI 左下原点底部，故仅在输出侧做单次 .downMirrored 恢复正立坐标
         return rawCI.oriented(.downMirrored)
     }
 }

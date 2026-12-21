@@ -48,5 +48,5 @@ jobs:
               --notes "iPhone 17 Pro Max 原生 Adaptive HDR (CIToneMapHeadroom + .hdrImage) + 纯理光/天芬光学滤镜 + 零拷贝显存管线。"
           gh release upload "$TAG" HDFCam-3.1-Verified.ipa --clobber
           gh release edit "$TAG" \
-            --title "柔光机 v3.1 (Gemini × Claude 联合验收版)" \
-            --notes "柔光机 v3.1（构建 ${GITHUB_SHA::7}）：经 Gemini × Claude 联合审计修复全部 P0/P1/P2 问题（CIToneMapHeadroom + .hdrImage 根除双重增益与 ProRAW HDR 丢失、取景/成片光晕一致、零拷贝显存直降 70%、移除屏幕固定噪声混叠）。"
+            --title "柔光机 v3.1 (Gemini × Claude 两轮审计修复版)" \
+            --notes "柔光机 v3.1（构建 ${GITHUB_SHA::7}）：经 Gemini × Claude 两轮代码审计修复全部静态 P0/P1/P2 问题（CIToneMapHeadroom + .hdrImage 自洽增益图、CIRenderDestination 显式坐标对齐、移除旧 MakerApple 元数据冲突、potentialEDRHeadroom 防死锁引导、零 CPU 拷贝纹理管线）。"
