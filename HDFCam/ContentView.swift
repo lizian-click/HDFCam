@@ -1,154 +1,110 @@
 import SwiftUI
 import PhotosUI
 
-// MARK: - 液态暗色毛玻璃光影材质系统
+// MARK: - Claude 低饱和中性炭灰与切向菲涅尔光影系统 (v3.3)
 
-private enum GlassTheme {
-    static let canvas       = Color(red: 0.031, green: 0.033, blue: 0.041)
-    static let glassFill    = Color(red: 0.092, green: 0.096, blue: 0.114).opacity(0.64)
-    static let sheetFill    = Color(red: 0.068, green: 0.072, blue: 0.086).opacity(0.84)
-    static let innerPill    = Color.white.opacity(0.13)
-    static let textPrimary  = Color(red: 0.955, green: 0.960, blue: 0.972)
-    static let textMuted    = Color(red: 0.545, green: 0.558, blue: 0.598)
-    static let amberDot     = Color(red: 0.950, green: 0.665, blue: 0.220)
-    static let rubyRed      = Color(red: 0.878, green: 0.404, blue: 0.353) // GR IV Monochrome 590nm 红滤镜指示色
+private enum Theme {
+    static let canvas    = Color(white: 0.071)                        // #121212 纯中性暗底
+    static let surface   = Color(white: 0.149)                        // #262626 实色控件底
+    static let glassTint = Color(white: 0.176).opacity(0.55)          // #2D2D2D @ 0.55 玻璃漫射着色
+    static let sheetTint = Color(white: 0.110).opacity(0.88)          // #1C1C1C @ 0.88 抽屉底色
+    static let selected  = Color(white: 0.227)                        // #3A3A3A 选中底（无描边）
+    static let hairline  = Color.white.opacity(0.08)                  // 0.5pt 极细分隔线
+    static let text1     = Color(white: 0.925)                        // #ECECEC 主文字
+    static let text2     = Color(white: 0.651)                        // #A6A6A6 次级文字
+    static let text3     = Color(white: 0.431)                        // #6E6E6E 说明与分组小标
+    static let primary   = Color(white: 0.937)                        // #EFEFEF 唯一高亮实心主色（快门/滑块）
+    static let onPrimary = Color(white: 0.086)                        // #161616 实心主钮内图标
+    static let accent    = Color(red: 0.878, green: 0.635, blue: 0.271) // #E0A245 全屏至多一处微弱状态点
+    static let redDot    = Color(red: 0.722, green: 0.361, blue: 0.306) // #B85C4E 仅红滤镜 5pt 指示点
 
-    static let rimGradient = LinearGradient(
+    /// 切向菲涅尔高光：仅亮上沿 0.5pt，峰值 14%，至中段消隐，零四周白框、零投影
+    static let fresnel = LinearGradient(
         stops: [
-            .init(color: .white.opacity(0.30), location: 0.00),
-            .init(color: .white.opacity(0.11), location: 0.36),
-            .init(color: .white.opacity(0.03), location: 0.72),
-            .init(color: .white.opacity(0.13), location: 1.00)
+            .init(color: .white.opacity(0.14), location: 0.00),
+            .init(color: .white.opacity(0.04), location: 0.45),
+            .init(color: .clear,               location: 1.00)
         ],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
-
-    static let topSheen = LinearGradient(
-        colors: [.white.opacity(0.10), .white.opacity(0.02), .clear],
         startPoint: .top,
         endPoint: .bottom
     )
 }
 
-private struct LiquidGlassCapsuleModifier: ViewModifier {
-    var cornerRadius: CGFloat? = nil
+private struct GlassSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
 
     func body(content: Content) -> some View {
-        if let r = cornerRadius {
-            let shape = RoundedRectangle(cornerRadius: r, style: .continuous)
-            content
-                .background {
-                    ZStack {
-                        shape.fill(.ultraThinMaterial)
-                        shape.fill(GlassTheme.glassFill)
-                        shape.fill(GlassTheme.topSheen)
-                    }
-                }
-                .overlay(shape.strokeBorder(GlassTheme.rimGradient, lineWidth: 0.9))
-                .shadow(color: .black.opacity(0.55), radius: 18, x: 0, y: 8)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(Theme.glassTint), in: shape)
         } else {
-            let shape = Capsule(style: .continuous)
-            content
-                .background {
-                    ZStack {
-                        shape.fill(.ultraThinMaterial)
-                        shape.fill(GlassTheme.glassFill)
-                        shape.fill(GlassTheme.topSheen)
-                    }
-                }
-                .overlay(shape.strokeBorder(GlassTheme.rimGradient, lineWidth: 0.9))
-                .shadow(color: .black.opacity(0.55), radius: 18, x: 0, y: 8)
+            content.background {
+                shape.fill(.ultraThinMaterial)
+                    .overlay(shape.fill(Theme.glassTint))
+                    .overlay(shape.strokeBorder(Theme.fresnel, lineWidth: 0.5))
+            }
         }
     }
 }
 
-private struct LiquidGlassCircleModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .background {
-                ZStack {
-                    Circle().fill(.ultraThinMaterial)
-                    Circle().fill(GlassTheme.glassFill)
-                    Circle().fill(GlassTheme.topSheen)
-                }
-            }
-            .overlay(Circle().strokeBorder(GlassTheme.rimGradient, lineWidth: 0.9))
-            .shadow(color: .black.opacity(0.55), radius: 16, x: 0, y: 7)
+private extension View {
+    func glassSurface<S: InsettableShape>(_ shape: S) -> some View {
+        modifier(GlassSurfaceModifier(shape: shape))
     }
 }
 
-// MARK: - 主相机视图
+// MARK: - 主相机界面（2 组浮层 · 画面边缘自然漫射 · 唯一高亮快门）
 
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
-    @State private var showOpticalBench = false
+    @State private var showBench = false
     @State private var flash = false
     @State private var shutterPressed = false
     @State private var focusPoint: CGPoint? = nil
     @State private var pickerItem: PhotosPickerItem? = nil
 
+    private let quietSpring = Animation.spring(response: 0.30, dampingFraction: 0.90)
+
     var body: some View {
         ZStack {
-            GlassTheme.canvas.ignoresSafeArea()
+            Theme.canvas.ignoresSafeArea()
 
-            GeometryReader { geo in
-                ZStack {
-                    Circle()
-                        .fill(Color.white.opacity(0.035))
-                        .frame(width: geo.size.width * 0.9)
-                        .blur(radius: 75)
-                        .offset(x: -geo.size.width * 0.2, y: -geo.size.height * 0.32)
-                    Circle()
-                        .fill(Color(red: 0.65, green: 0.72, blue: 0.88).opacity(0.03))
-                        .frame(width: geo.size.width * 0.85)
-                        .blur(radius: 85)
-                        .offset(x: geo.size.width * 0.22, y: geo.size.height * 0.36)
-                }
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-
-            VStack(spacing: 8) {
-                topFloatingBar
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-
+            VStack(spacing: 0) {
+                // 1. 铺满宽度的 3:4 纯净取景舞台（顶栏直接悬浮于画面上方，由真实取景光线穿透毛玻璃）
                 viewfinderStage
-                    .padding(.horizontal, 10)
 
-                filterPillDock
+                Spacer(minLength: 8)
 
-                if camera.look.mono != .off {
-                    grMonochromeQuickBar
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                // 2. 底部纯净炭灰控制区（零外层玻璃胶囊、零重复边框）
+                VStack(spacing: 12) {
+                    filterRow
+
+                    if camera.look.mono != .off {
+                        monochromePresetRow
+                            .transition(.opacity)
+                    }
+
+                    sliderRow
+                        .padding(.horizontal, 22)
+
+                    shutterRow
+                        .padding(.horizontal, 30)
+                        .padding(.top, 2)
                 }
-
-                floatingSculptedSliderBar
-                    .padding(.horizontal, 16)
-
-                bottomShutterDock
-                    .padding(.horizontal, 26)
-                    .padding(.bottom, 16)
-                    .padding(.top, 2)
+                .padding(.bottom, 18)
             }
 
-            if showOpticalBench {
-                Color.black.opacity(0.38)
+            if showBench {
+                Color.black.opacity(0.42)
                     .ignoresSafeArea()
                     .transition(.opacity)
                     .onTapGesture {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                            showOpticalBench = false
-                        }
+                        withAnimation(quietSpring) { showBench = false }
                     }
 
                 VStack {
                     Spacer()
                     OpticalBenchSheet(camera: camera) {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                            showOpticalBench = false
-                        }
+                        withAnimation(quietSpring) { showBench = false }
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -174,52 +130,113 @@ struct ContentView: View {
         }
     }
 
-    private var apertureBadgeText: String {
-        if camera.selectedKind.isRicohHDF {
-            return String(format: "GR f/%.1f", camera.look.grAperture)
+    // MARK: - 取景舞台（无描边、无投影、无人工暗角；顶栏与焦段静置其上）
+
+    private var viewfinderStage: some View {
+        ZStack {
+            GeometryReader { geo in
+                ZStack {
+                    CameraPreview(camera: camera) { normPt in
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        let px = normPt.x * geo.size.width
+                        let py = normPt.y * geo.size.height
+                        withAnimation(quietSpring) {
+                            focusPoint = CGPoint(x: px, y: py)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) {
+                            withAnimation(.easeOut(duration: 0.20)) { focusPoint = nil }
+                        }
+                    }
+
+                    if let fp = focusPoint {
+                        FocusReticleView()
+                            .position(fp)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+
+            if flash {
+                Color.black.opacity(0.48).allowsHitTesting(false)
+            }
+
+            // 顶部悬浮层（最多左右两组，让画面高光自然漫射穿透材质）
+            VStack {
+                topOverlayBar
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+
+                if camera.isBypassing {
+                    Text("原片对比")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.text1)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .glassSurface(Capsule(style: .continuous))
+                        .padding(.top, 6)
+                        .allowsHitTesting(false)
+                }
+
+                Spacer()
+
+                // 画面底部内嵌焦段或导入提示（去外层玻璃胶囊，仅选中项带静谧炭灰底）
+                if camera.isEditingImport {
+                    Text("长按画面对比原片")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(Theme.text2)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .glassSurface(Capsule(style: .continuous))
+                        .padding(.bottom, 12)
+                        .allowsHitTesting(false)
+                } else if !camera.lensOptions.isEmpty {
+                    focalLengthBar
+                        .padding(.bottom, 12)
+                }
+            }
+
+            if let t = camera.toast {
+                Text(t)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.text1)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .glassSurface(Capsule(style: .continuous))
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
+
+            if !camera.authorized && !camera.isEditingImport {
+                Text("请在 设置 → 柔光机 中开启相机权限")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(Theme.text2)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .glassSurface(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
         }
-        if camera.look.mono != .off {
-            return camera.look.redFilter ? "R25A 590" : "MONO"
-        }
-        return String(format: "f/%.2f", camera.activeLensFNumber)
+        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+        .clipped()
     }
 
-    private var topFloatingBar: some View {
-        HStack(spacing: 10) {
-            if camera.isEditingImport {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    camera.exitImportMode()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(GlassTheme.textPrimary)
-                        .frame(width: 40, height: 40)
-                        .modifier(LiquidGlassCircleModifier())
+    private var topOverlayBar: some View {
+        HStack {
+            if camera.saveOriginal && !camera.isEditingImport {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Theme.accent)
+                        .frame(width: 5, height: 5)
+                    Text("保留原片")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(Theme.text2)
                 }
-            } else {
-                PhotosPicker(selection: $pickerItem, matching: .images) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(GlassTheme.textPrimary)
-                        .frame(width: 40, height: 40)
-                        .modifier(LiquidGlassCircleModifier())
-                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .glassSurface(Capsule(style: .continuous))
             }
 
-            Spacer(minLength: 4)
-
-            VStack(spacing: 1) {
-                Text(camera.selectedKind.rawValue)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(GlassTheme.textPrimary)
-                Text(camera.selectedKind.brandSubtitle)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .tracking(0.4)
-                    .foregroundStyle(GlassTheme.textMuted)
-            }
-
-            Spacer(minLength: 4)
+            Spacer()
 
             HStack(spacing: 0) {
                 Button {
@@ -230,369 +247,218 @@ struct ContentView: View {
                         camera.engineMode = .photonicHDR
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(camera.look.redFilter && camera.look.mono != .off ? GlassTheme.rubyRed : GlassTheme.amberDot)
-                            .frame(width: 5, height: 5)
-                        Text(camera.engineMode == .photonicHDR ? "HDR" : "RAW")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .foregroundStyle(GlassTheme.textPrimary)
-                    }
-                    .padding(.leading, 12)
-                    .padding(.trailing, 9)
-                    .frame(height: 38)
+                    Text(camera.engineMode == .photonicHDR ? "HDR" : "RAW")
+                        .font(.system(size: 13, weight: .medium))
+                        .tracking(0.2)
+                        .foregroundStyle(Theme.text1)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 11)
+                        .frame(height: 36)
                 }
 
                 Rectangle()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: 0.8, height: 14)
+                    .fill(Theme.hairline)
+                    .frame(width: 0.5, height: 14)
 
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    camera.highRes24MP.toggle()
+                    withAnimation(quietSpring) { showBench = true }
                 } label: {
-                    Text(camera.highRes24MP ? "24M" : "12M")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(camera.highRes24MP ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                        .padding(.horizontal, 8)
-                        .frame(height: 38)
-                }
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: 0.8, height: 14)
-
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        showOpticalBench = true
-                    }
-                } label: {
-                    Text(apertureBadgeText)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle((camera.selectedKind.isRicohHDF || camera.look.mono != .off) ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                        .padding(.leading, 8)
-                        .padding(.trailing, 12)
-                        .frame(height: 38)
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.text1)
+                        .padding(.leading, 11)
+                        .padding(.trailing, 14)
+                        .frame(height: 36)
                 }
             }
-            .modifier(LiquidGlassCapsuleModifier())
+            .glassSurface(Capsule(style: .continuous))
         }
     }
 
-    private var viewfinderStage: some View {
-        let frameShape = RoundedRectangle(cornerRadius: 26, style: .continuous)
-        return ZStack {
-            GeometryReader { geo in
-                ZStack {
-                    CameraPreview(camera: camera) { normPt in
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        let px = normPt.x * geo.size.width
-                        let py = normPt.y * geo.size.height
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) {
-                            focusPoint = CGPoint(x: px, y: py)
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                            withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil }
-                        }
+    private var focalLengthBar: some View {
+        HStack(spacing: 6) {
+            ForEach(camera.lensOptions) { opt in
+                let active = camera.zoomLabel == opt.id
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        camera.selectLens(opt)
                     }
-
-                    VStack {
-                        LinearGradient(colors: [.black.opacity(0.22), .clear], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 34)
-                        Spacer()
-                        LinearGradient(colors: [.clear, .black.opacity(0.30)], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 56)
-                    }
-                    .allowsHitTesting(false)
-
-                    if let fp = focusPoint {
-                        FocusReticleView()
-                            .position(fp)
-                            .allowsHitTesting(false)
-                    }
-                }
-            }
-            .clipShape(frameShape)
-            .overlay(
-                frameShape.strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.18), .white.opacity(0.05), .white.opacity(0.08)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.8
-                )
-            )
-            .shadow(color: .black.opacity(0.65), radius: 22, x: 0, y: 10)
-
-            if flash {
-                frameShape.fill(Color.black.opacity(0.55)).allowsHitTesting(false)
-            }
-
-            if camera.isBypassing {
-                VStack {
-                    Text("彩色原片直通")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(GlassTheme.textPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .modifier(LiquidGlassCapsuleModifier())
-                        .padding(.top, 14)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-            }
-
-            if let t = camera.toast {
-                Text(t)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(GlassTheme.textPrimary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .modifier(LiquidGlassCapsuleModifier())
-                    .transition(.opacity)
-            }
-
-            if !camera.authorized && !camera.isEditingImport {
-                Text("请在 设置 → 柔光机 中开启相机权限")
-                    .font(.footnote)
-                    .foregroundStyle(GlassTheme.textMuted)
-                    .padding(16)
-                    .modifier(LiquidGlassCapsuleModifier(cornerRadius: 16))
-            }
-
-            VStack {
-                Spacer()
-                if camera.isEditingImport {
-                    Text(camera.look.mono != .off ? "长按画面对比彩色原片 · 点快门保存 GR 黑白" : "长按画面对比严格原片 · 点快门保存 P3 HDR")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(GlassTheme.textMuted)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .modifier(LiquidGlassCapsuleModifier())
-                        .padding(.bottom, 12)
-                } else if !camera.lensOptions.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(camera.lensOptions) { opt in
-                            let active = camera.zoomLabel == opt.id
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                                    camera.selectLens(opt)
-                                }
-                            } label: {
-                                Text(active ? "\(opt.id)×" : opt.id)
-                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium, design: .rounded))
-                                    .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                                    .frame(minWidth: 34, minHeight: 28)
-                                    .padding(.horizontal, active ? 4 : 0)
-                                    .background {
-                                        if active {
-                                            Capsule(style: .continuous)
-                                                .fill(GlassTheme.innerPill)
-                                                .overlay(
-                                                    Capsule(style: .continuous)
-                                                        .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.6)
-                                                )
-                                        }
-                                    }
+                } label: {
+                    Text(active ? "\(opt.id)×" : opt.id)
+                        .font(.system(size: 13, weight: active ? .medium : .regular))
+                        .monospacedDigit()
+                        .tracking(0.2)
+                        .foregroundStyle(active ? Theme.text1 : Theme.text2)
+                        .frame(minWidth: 34, minHeight: 28)
+                        .padding(.horizontal, active ? 6 : 2)
+                        .background {
+                            if active {
+                                Capsule(style: .continuous)
+                                    .fill(Theme.selected.opacity(0.86))
                             }
                         }
-                    }
-                    .padding(4)
-                    .modifier(LiquidGlassCapsuleModifier())
-                    .padding(.bottom, 12)
                 }
             }
         }
     }
 
-    private var filterPillDock: some View {
+    // MARK: - 滤镜横排与黑白预设行（纯文字 + 静谧选中底，零外框、零色点）
+
+    private var filterRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
                 ForEach(OpticalFilterKind.allCases) { kind in
                     let active = camera.selectedKind == kind
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                        withAnimation(.easeOut(duration: 0.15)) {
                             camera.selectFilter(kind)
                         }
                     } label: {
-                        HStack(spacing: 5) {
-                            if active && kind != .native {
-                                Circle()
-                                    .fill(kind.isMonochrome ? Color.white.opacity(0.85) : GlassTheme.amberDot)
-                                    .frame(width: 4.5, height: 4.5)
+                        Text(kind.rawValue)
+                            .font(.system(size: 13, weight: active ? .medium : .regular))
+                            .foregroundStyle(active ? Theme.text1 : Theme.text2)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background {
+                                if active {
+                                    Capsule(style: .continuous).fill(Theme.selected)
+                                }
                             }
-                            Text(kind.rawValue)
-                                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background {
-                            if active {
-                                Capsule(style: .continuous)
-                                    .fill(GlassTheme.innerPill)
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.6)
-                                    )
-                            }
-                        }
                     }
                 }
             }
-            .padding(4)
-            .modifier(LiquidGlassCapsuleModifier())
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
         }
     }
 
-    /// 理光 GR IV Monochrome 快捷影调与 590nm 内置红滤镜舱
-    private var grMonochromeQuickBar: some View {
+    private var monochromePresetRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    camera.look.redFilter.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(camera.look.redFilter ? GlassTheme.rubyRed : Color.white.opacity(0.24))
-                            .frame(width: 5.5, height: 5.5)
-                        Text("红滤镜")
-                            .font(.system(size: 11.5, weight: camera.look.redFilter ? .semibold : .regular))
-                            .foregroundStyle(camera.look.redFilter ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        camera.look.redFilter.toggle()
                     }
-                    .padding(.horizontal, 10)
+                } label: {
+                    HStack(spacing: 5) {
+                        if camera.look.redFilter {
+                            Circle()
+                                .fill(Theme.redDot)
+                                .frame(width: 5, height: 5)
+                        }
+                        Text("红滤镜")
+                            .font(.system(size: 13, weight: camera.look.redFilter ? .medium : .regular))
+                            .foregroundStyle(camera.look.redFilter ? Theme.text1 : Theme.text2)
+                    }
+                    .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background {
                         if camera.look.redFilter {
-                            Capsule(style: .continuous)
-                                .fill(GlassTheme.rubyRed.opacity(0.22))
-                                .overlay(Capsule(style: .continuous).strokeBorder(GlassTheme.rubyRed.opacity(0.55), lineWidth: 0.7))
+                            Capsule(style: .continuous).fill(Theme.selected)
                         }
                     }
                 }
 
                 Rectangle()
-                    .fill(Color.white.opacity(0.10))
-                    .frame(width: 0.8, height: 14)
+                    .fill(Theme.hairline)
+                    .frame(width: 0.5, height: 12)
                     .padding(.horizontal, 2)
 
                 ForEach(GRMonoPreset.allCases.filter { $0 != .off }) { preset in
                     let active = camera.look.mono == preset
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(.easeOut(duration: 0.15)) {
                             camera.setMonoPreset(preset)
                         }
                     } label: {
                         Text(preset.rawValue)
-                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                            .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                            .padding(.horizontal, 10)
+                            .font(.system(size: 13, weight: active ? .medium : .regular))
+                            .foregroundStyle(active ? Theme.text1 : Theme.text2)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 6)
                             .background {
                                 if active {
-                                    Capsule(style: .continuous)
-                                        .fill(GlassTheme.innerPill)
-                                        .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.20), lineWidth: 0.6))
+                                    Capsule(style: .continuous).fill(Theme.selected)
                                 }
                             }
                     }
                 }
             }
-            .padding(3.5)
-            .modifier(LiquidGlassCapsuleModifier())
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
         }
     }
 
-    private var floatingSculptedSliderBar: some View {
-        HStack(spacing: 12) {
+    // MARK: - 极简纯色细滑杆（双击复位默认值）
+
+    private var sliderRow: some View {
+        HStack(spacing: 14) {
             if camera.selectedKind == .native && camera.look.mono == .off {
-                Image(systemName: "plusminus.circle")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(GlassTheme.textMuted)
-                    .frame(width: 24)
-
-                GlassTrackSlider(value: $camera.ev, range: -2.0...2.0)
-
+                MinimalTrackSlider(
+                    value: $camera.ev,
+                    range: -2.0...2.0,
+                    detentStep: 1.0
+                )
                 Text(String(format: "%+.1f EV", camera.ev))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(GlassTheme.textMuted)
-                    .frame(width: 58, alignment: .trailing)
+                    .font(.system(size: 13, weight: .regular))
+                    .monospacedDigit()
+                    .tracking(0.2)
+                    .foregroundStyle(Theme.text2)
+                    .frame(minWidth: 64, alignment: .trailing)
             } else {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    camera.selectFilter(camera.selectedKind)
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(GlassTheme.textMuted)
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.white.opacity(0.07)))
-                }
-
-                GlassTrackSlider(
+                MinimalTrackSlider(
                     value: Binding(
                         get: { camera.primaryIntensity },
                         set: { camera.primaryIntensity = $0 }
                     ),
-                    range: camera.primaryRange
+                    range: camera.primaryRange,
+                    detentStep: 1.0
                 )
-
                 Text(camera.primaryDisplayValue)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(GlassTheme.textPrimary.opacity(0.88))
-                    .frame(minWidth: 78, alignment: .trailing)
-            }
-
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                    showOpticalBench = true
-                }
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(Color.black)
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle()
-                            .fill(GlassTheme.textPrimary)
-                            .shadow(color: .white.opacity(0.18), radius: 6, x: 0, y: 0)
-                    )
+                    .font(.system(size: 13, weight: .regular))
+                    .monospacedDigit()
+                    .tracking(0.2)
+                    .foregroundStyle(Theme.text2)
+                    .frame(minWidth: 84, alignment: .trailing)
             }
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 7)
-        .frame(height: 48)
-        .modifier(LiquidGlassCapsuleModifier())
+        .frame(height: 30)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if camera.selectedKind == .native && camera.look.mono == .off {
+                camera.ev = 0
+            } else {
+                camera.selectFilter(camera.selectedKind)
+            }
+        }
     }
 
-    private var bottomShutterDock: some View {
-        HStack {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                camera.saveOriginal.toggle()
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: camera.saveOriginal ? "square.on.square.fill" : "square.on.square")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(camera.saveOriginal ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                        .frame(width: 46, height: 46)
-                        .modifier(LiquidGlassCircleModifier())
+    // MARK: - 底部快门区（全屏唯一实心高亮 #EFEFEF，无渐变、无发光）
 
-                    if camera.saveOriginal {
-                        Circle()
-                            .fill(GlassTheme.amberDot)
-                            .frame(width: 6, height: 6)
-                            .offset(x: -4, y: 4)
-                    }
+    private var shutterRow: some View {
+        HStack {
+            if camera.isEditingImport {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    camera.exitImportMode()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.text1)
+                        .frame(width: 44, height: 44)
+                        .glassSurface(Circle())
+                }
+            } else {
+                PhotosPicker(selection: $pickerItem, matching: .images) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(Theme.text2)
+                        .frame(width: 44, height: 44)
+                        .glassSurface(Circle())
                 }
             }
 
@@ -600,39 +466,31 @@ struct ContentView: View {
 
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                withAnimation(.spring(response: 0.16, dampingFraction: 0.65)) { shutterPressed = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { shutterPressed = false }
+                withAnimation(.easeOut(duration: 0.12)) { shutterPressed = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    withAnimation(quietSpring) { shutterPressed = false }
                 }
                 if !camera.isEditingImport {
                     flash = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { flash = false }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { flash = false }
                 }
                 camera.capture()
             } label: {
                 ZStack {
                     Circle()
-                        .frame(width: 76, height: 76)
-                        .modifier(LiquidGlassCircleModifier())
+                        .strokeBorder(Theme.primary.opacity(0.90), lineWidth: 2.0)
+                        .frame(width: 74, height: 74)
 
                     Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: camera.busy
-                                    ? [Color.white.opacity(0.45), Color.white.opacity(0.30)]
-                                    : [Color.white, Color(red: 0.88, green: 0.89, blue: 0.92)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: 58, height: 58)
-                        .scaleEffect(shutterPressed ? 0.90 : 1.0)
-                        .shadow(color: .white.opacity(0.16), radius: 8, x: 0, y: 2)
+                        .fill(Theme.primary)
+                        .frame(width: 62, height: 62)
+                        .opacity(camera.busy ? 0.40 : 1.0)
+                        .scaleEffect(shutterPressed ? 0.92 : 1.0)
 
                     if camera.isEditingImport {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(Color.black)
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(Theme.onPrimary)
                     }
                 }
             }
@@ -644,28 +502,23 @@ struct ContentView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 camera.xdrPreview.toggle()
             } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: camera.xdrPreview ? "sun.max.fill" : "sun.min")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(camera.xdrPreview ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                        .frame(width: 46, height: 46)
-                        .modifier(LiquidGlassCircleModifier())
-
-                    if camera.xdrPreview {
-                        Circle()
-                            .fill(GlassTheme.amberDot)
-                            .frame(width: 6, height: 6)
-                            .offset(x: -4, y: 4)
-                    }
-                }
+                Image(systemName: camera.xdrPreview ? "sun.max.fill" : "sun.min")
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(camera.xdrPreview ? Theme.text1 : Theme.text2)
+                    .frame(width: 44, height: 44)
+                    .glassSurface(Circle())
             }
         }
     }
 }
 
-private struct GlassTrackSlider: View {
+// MARK: - 2pt 纯色轨道滑杆（仅跨越整档时轻触反馈）
+
+private struct MinimalTrackSlider: View {
     @Binding var value: Float
     let range: ClosedRange<Float>
+    var detentStep: Float? = nil
+    @State private var lastDetent: Int? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -676,33 +529,37 @@ private struct GlassTrackSlider: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.10))
-                    .frame(height: 4)
+                    .fill(Color.white.opacity(0.16))
+                    .frame(height: 2)
 
                 Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.45), GlassTheme.textPrimary],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: max(thumbX, 4), height: 4)
+                    .fill(Color.white.opacity(0.70))
+                    .frame(width: max(thumbX, 2), height: 2)
 
                 Circle()
-                    .fill(GlassTheme.textPrimary)
-                    .frame(width: 16, height: 16)
-                    .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 2)
-                    .offset(x: min(max(thumbX - 8, 0), max(w - 16, 0)))
+                    .fill(Theme.primary)
+                    .frame(width: 18, height: 18)
+                    .offset(x: min(max(thumbX - 9, 0), max(w - 18, 0)))
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 2)
                     .onChanged { g in
                         let t = Float(min(max(g.location.x / w, 0), 1))
-                        value = range.lowerBound + t * span
+                        let next = range.lowerBound + t * span
+                        if let step = detentStep, step > 0 {
+                            let d = Int((next / step).rounded())
+                            if let prev = lastDetent, prev != d, abs(next - Float(d) * step) < step * 0.08 {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                lastDetent = d
+                            } else if lastDetent == nil {
+                                lastDetent = d
+                            }
+                        }
+                        value = next
                     }
+                    .onEnded { _ in lastDetent = nil }
             )
         }
         .frame(height: 28)
@@ -711,74 +568,71 @@ private struct GlassTrackSlider: View {
 
 private struct FocusReticleView: View {
     var body: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.82), lineWidth: 1.2)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.05))
-            )
-            .frame(width: 62, height: 62)
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .strokeBorder(Theme.primary.opacity(0.82), lineWidth: 0.8)
+            .frame(width: 56, height: 56)
     }
 }
+
+// MARK: - 镜头与显影抽屉（无卡片框、无开发者术语、纯细线分隔）
 
 private struct OpticalBenchSheet: View {
     @ObservedObject var camera: CameraManager
     var close: () -> Void
+    @State private var showAdvanced = false
 
     var body: some View {
         let sheetShape = UnevenRoundedRectangle(
-            topLeadingRadius: 28,
+            topLeadingRadius: 24,
             bottomLeadingRadius: 0,
             bottomTrailingRadius: 0,
-            topTrailingRadius: 28,
+            topTrailingRadius: 24,
             style: .continuous
         )
 
         VStack(spacing: 0) {
             Capsule()
-                .fill(Color.white.opacity(0.22))
-                .frame(width: 38, height: 4)
+                .fill(Color.white.opacity(0.18))
+                .frame(width: 34, height: 3.5)
                 .padding(.top, 10)
 
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("光学与感光叠装台")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(GlassTheme.textPrimary)
-                    Text("Apple Photonic P3 HDR · 理光 HDF/黑白 · 天芬实测组")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(GlassTheme.textMuted)
-                }
+                Text("镜头与显影")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.text1)
+
                 Spacer()
+
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     camera.selectFilter(camera.selectedKind)
                     camera.ev = 0
                 } label: {
                     Text("重置")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(GlassTheme.textMuted)
-                        .padding(.horizontal, 12)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(Theme.text2)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.white.opacity(0.08)))
                 }
 
                 Button(action: close) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(Color.black)
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(GlassTheme.textPrimary))
+                    Text("完成")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.text1)
+                        .padding(.leading, 8)
+                        .padding(.vertical, 6)
                 }
-                .padding(.leading, 8)
             }
             .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+
+            Rectangle().fill(Theme.hairline).frame(height: 0.5)
 
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
-                    benchGroup(title: "APPLE 17 PRO MAX 采集与标定白链路") {
+                VStack(alignment: .leading, spacing: 20) {
+                    // 1. 拍摄
+                    sectionBlock("拍摄") {
                         HStack(spacing: 6) {
                             ForEach(CaptureEngineMode.allCases) { mode in
                                 if mode != .proRAW || camera.rawSupported {
@@ -788,38 +642,45 @@ private struct OpticalBenchSheet: View {
                                         camera.engineMode = mode
                                     } label: {
                                         Text(mode.rawValue)
-                                            .font(.system(size: 12, weight: active ? .semibold : .regular))
-                                            .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                                            .font(.system(size: 13, weight: active ? .medium : .regular))
+                                            .foregroundStyle(active ? Theme.text1 : Theme.text2)
                                             .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 8)
+                                            .frame(height: 34)
                                             .background {
                                                 if active {
-                                                    Capsule()
-                                                        .fill(GlassTheme.innerPill)
-                                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.6))
+                                                    Capsule(style: .continuous).fill(Theme.selected)
                                                 }
                                             }
                                     }
                                 }
                             }
                         }
-                        .padding(4)
-                        .background(Capsule().fill(Color.black.opacity(0.32)))
+                        .padding(3)
+                        .background(Capsule(style: .continuous).fill(Theme.surface))
 
-                        benchSlider("硬件曝光补偿", $camera.ev, -2.0...2.0) {
+                        HStack(spacing: 8) {
+                            togglePill(title: camera.highRes24MP ? "2400 万像素" : "1200 万像素", isOn: camera.highRes24MP) {
+                                camera.highRes24MP.toggle()
+                            }
+                            togglePill(title: "同时保存原片", isOn: camera.saveOriginal) {
+                                camera.saveOriginal.toggle()
+                            }
+                        }
+
+                        sheetSlider("曝光补偿", $camera.ev, -2.0...2.0) {
                             String(format: "%+.1f EV", $0)
                         }
-                        benchSlider("线性亮度微调", $camera.look.exposure, -1.2...1.2) {
-                            String(format: "%+.2f 档", $0)
-                        }
-                        benchSlider("HDR 光瓣标定白折算 β", $camera.look.hdrLobeBeta, 0.10...0.60) {
-                            String(format: "%.2f", $0)
+                        sheetSlider("画面亮度", $camera.look.exposure, -1.2...1.2) {
+                            String(format: "%+.2f", $0)
                         }
                     }
 
-                    benchGroup(title: "RICOH GR IV 黑白感光组（DNG & 24色卡实测，可叠任意光学镜）") {
+                    sectionDivider
+
+                    // 2. 理光黑白
+                    sectionBlock("理光黑白") {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 ForEach(GRMonoPreset.allCases) { preset in
                                     let active = camera.look.mono == preset
                                     Button {
@@ -827,22 +688,18 @@ private struct OpticalBenchSheet: View {
                                         camera.setMonoPreset(preset)
                                     } label: {
                                         Text(preset.rawValue)
-                                            .font(.system(size: 12, weight: active ? .semibold : .regular))
-                                            .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 7)
+                                            .font(.system(size: 13, weight: active ? .medium : .regular))
+                                            .foregroundStyle(active ? Theme.text1 : Theme.text2)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 32)
                                             .background {
                                                 if active {
-                                                    Capsule()
-                                                        .fill(GlassTheme.innerPill)
-                                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                                                    Capsule(style: .continuous).fill(Theme.selected)
                                                 }
                                             }
                                     }
                                 }
                             }
-                            .padding(3)
-                            .background(Capsule().fill(Color.black.opacity(0.32)))
                         }
 
                         if camera.look.mono != .off {
@@ -851,116 +708,162 @@ private struct OpticalBenchSheet: View {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     camera.look.redFilter.toggle()
                                 } label: {
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(camera.look.redFilter ? GlassTheme.rubyRed : Color.white.opacity(0.22))
-                                            .frame(width: 6, height: 6)
-                                        Text(camera.look.redFilter ? "590nm 红滤镜：开" : "590nm 红滤镜：关")
-                                            .font(.system(size: 12, weight: .medium))
-                                            .foregroundStyle(camera.look.redFilter ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                                    HStack(spacing: 6) {
+                                        if camera.look.redFilter {
+                                            Circle().fill(Theme.redDot).frame(width: 5, height: 5)
+                                        }
+                                        Text("红滤镜")
+                                            .font(.system(size: 13, weight: camera.look.redFilter ? .medium : .regular))
+                                            .foregroundStyle(camera.look.redFilter ? Theme.text1 : Theme.text2)
                                     }
                                     .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        Capsule().fill(camera.look.redFilter ? GlassTheme.rubyRed.opacity(0.20) : Color.black.opacity(0.30))
-                                    )
+                                    .frame(height: 36)
+                                    .background(Capsule(style: .continuous).fill(camera.look.redFilter ? Theme.selected : Theme.surface))
                                 }
 
                                 Button {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     camera.look.monoLight = (camera.look.monoLight == .daylight) ? .tungsten : .daylight
                                 } label: {
-                                    Text("光谱：\(camera.look.monoLight.rawValue)")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(GlassTheme.textPrimary.opacity(0.88))
+                                    Text("光源 · \(camera.look.monoLight.rawValue)")
+                                        .font(.system(size: 13, weight: .regular))
+                                        .foregroundStyle(Theme.text1)
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 8)
-                                        .background(Capsule().fill(Color.black.opacity(0.30)))
+                                        .frame(height: 36)
+                                        .background(Capsule(style: .continuous).fill(Theme.surface))
                                 }
                             }
 
-                            benchSlider("影调对比度", $camera.look.monoContrast, -4.0...4.0) {
+                            sheetSlider("对比度", $camera.look.monoContrast, -4.0...4.0) {
                                 String(format: "%+.1f", $0)
                             }
-                            benchSlider("冷暖调色（中间调）", $camera.look.monoToning, -4.0...4.0) {
-                                abs($0) < 0.15 ? "中性 0" : ($0 > 0 ? String(format: "暖棕 +%.1f", $0) : String(format: "冷蓝 %.1f", $0))
+                            sheetSlider("冷暖调色", $camera.look.monoToning, -4.0...4.0) {
+                                abs($0) < 0.15 ? "中性" : ($0 > 0 ? String(format: "暖 +%.1f", $0) : String(format: "冷 %.1f", $0))
                             }
-                            benchSlider("传感器颗粒强度", $camera.look.monoGrain, 0...3.0) {
+                            sheetSlider("颗粒度", $camera.look.monoGrain, 0...3.0) {
                                 $0 < 0.05 ? "关" : String(format: "%.1f", $0)
                             }
                             if camera.look.monoGrain >= 0.05 {
-                                benchSlider("颗粒尺寸（1细 · 2标准 · 3粗）", $camera.look.monoGrainSize, 1.0...3.0) {
+                                sheetSlider("颗粒尺寸", $camera.look.monoGrainSize, 1.0...3.0) {
                                     String(format: "%.1f", $0)
                                 }
                             }
-                            benchSlider("无马赛克锐度补偿", $camera.look.monoDetail, 0...2.0) {
+                            sheetSlider("细节锐度", $camera.look.monoDetail, 0...2.0) {
                                 String(format: "%.2f×", $0)
                             }
                         }
                     }
 
-                    benchGroup(title: "RICOH 理光 HDF 光学组（波动光学核蒸馏 + 样张校准）") {
-                        benchSlider("GR IV HDF 强度", $camera.look.hdf, 0...1.35) {
+                    sectionDivider
+
+                    // 3. 理光 HDF
+                    sectionBlock("理光 HDF") {
+                        sheetSlider("柔光强度", $camera.look.hdf, 0...1.35) {
                             $0 < 0.02 ? "关" : String(format: "%.2f", $0)
                         }
-                        benchSlider("虚拟 GR 光阑光圈（风格）", $camera.look.grAperture, 2.0...11.0) {
+                        sheetSlider("光圈响应", $camera.look.grAperture, 2.0...11.0) {
                             String(format: "f/%.1f", $0)
                         }
-                        benchSlider("HDF 圆顶折射宽晕", $camera.look.hdfWide, 0...1.0) {
-                            $0 < 0.02 ? "默认关（实拍校准）" : String(format: "+%.2f", $0)
+                        sheetSlider("远场宽晕", $camera.look.hdfWide, 0...1.0) {
+                            $0 < 0.02 ? "关" : String(format: "%.2f", $0)
                         }
                     }
 
-                    benchGroup(title: "TIFFEN 天芬电影滤镜组（Toyo 暗房基准标定，支持混叠）") {
-                        benchSlider("黑柔 Black Pro-Mist（全四档实测）", $camera.look.bpm, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("微光 Glimmerglass（全四档实测）", $camera.look.glimmer, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("珠光 Pearlescent（1/2~1实测·低档外推）", $camera.look.pearl, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("黑丝绒 Black Satin（1档实测·低档外推）", $camera.look.blackSatin, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("柔缎 Pure Satin（实测强度排序·低档外推）", $camera.look.satin, 0...4.0) { tiffenGrade($0) }
+                    sectionDivider
+
+                    // 4. 天芬滤镜（支持多片叠装）
+                    sectionBlock("天芬滤镜") {
+                        sheetSlider("黑柔 Black Pro-Mist", $camera.look.bpm, 0...4.0, step: 1.0) { tiffenGrade($0) }
+                        sheetSlider("微光 Glimmerglass", $camera.look.glimmer, 0...4.0, step: 1.0) { tiffenGrade($0) }
+                        sheetSlider("珠光 Pearlescent", $camera.look.pearl, 0...4.0, step: 1.0) { tiffenGrade($0) }
+                        sheetSlider("黑丝绒 Black Satin", $camera.look.blackSatin, 0...4.0, step: 1.0) { tiffenGrade($0) }
+                        sheetSlider("柔缎 Pure Satin", $camera.look.satin, 0...4.0, step: 1.0) { tiffenGrade($0) }
+                    }
+
+                    sectionDivider
+
+                    // 5. 折叠收纳的高级校准说明（默认收起，不干扰日常拍摄）
+                    VStack(alignment: .leading, spacing: 12) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) { showAdvanced.toggle() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 13, weight: .regular))
+                                Text("高级校准与数据说明")
+                                    .font(.system(size: 13, weight: .regular))
+                                Spacer()
+                                Image(systemName: showAdvanced ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 11, weight: .regular))
+                            }
+                            .foregroundStyle(Theme.text3)
+                        }
+
+                        if showAdvanced {
+                            sheetSlider("高光散射折算 β", $camera.look.hdrLobeBeta, 0.10...0.60) {
+                                String(format: "%.2f", $0)
+                            }
+                            Text("理光 HDF 源自波动光学蒸馏核，GR 黑白源自真机 DNG 与 24 色卡标定；天芬黑柔与微光全四档、珠光 1/2–1 档、黑丝绒与柔缎 1 档为暗房同机位实测，其余低档按光学密度幂律外推。")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(Theme.text3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 38)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 36)
             }
         }
         .frame(maxHeight: UIScreen.main.bounds.height * 0.68)
         .background {
-            ZStack {
-                sheetShape.fill(.ultraThinMaterial)
-                sheetShape.fill(GlassTheme.sheetFill)
-                sheetShape.fill(GlassTheme.topSheen)
-            }
+            sheetShape.fill(.ultraThinMaterial)
+                .overlay(sheetShape.fill(Theme.sheetTint))
+                .overlay(sheetShape.strokeBorder(Theme.fresnel, lineWidth: 0.5))
         }
-        .overlay(sheetShape.strokeBorder(GlassTheme.rimGradient, lineWidth: 0.9))
-        .shadow(color: .black.opacity(0.70), radius: 28, x: 0, y: -6)
     }
 
-    private func benchGroup<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        let box = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        return VStack(alignment: .leading, spacing: 10) {
+    private var sectionDivider: some View {
+        Rectangle().fill(Theme.hairline).frame(height: 0.5)
+    }
+
+    private func sectionBlock<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
             Text(title)
-                .font(.system(size: 10.5, weight: .semibold))
-                .tracking(0.8)
-                .foregroundStyle(GlassTheme.textMuted)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.text3)
             content()
         }
-        .padding(14)
-        .background(box.fill(Color.white.opacity(0.04)))
-        .overlay(box.strokeBorder(Color.white.opacity(0.07), lineWidth: 0.7))
     }
 
-    private func benchSlider(_ title: String, _ value: Binding<Float>, _ range: ClosedRange<Float>, _ fmt: @escaping (Float) -> String) -> some View {
+    private func togglePill(title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: isOn ? .medium : .regular))
+                .foregroundStyle(isOn ? Theme.text1 : Theme.text2)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(Capsule(style: .continuous).fill(isOn ? Theme.selected : Theme.surface))
+        }
+    }
+
+    private func sheetSlider(_ title: String, _ value: Binding<Float>, _ range: ClosedRange<Float>, step: Float? = nil, _ fmt: @escaping (Float) -> String) -> some View {
         VStack(spacing: 4) {
             HStack {
                 Text(title)
                     .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(GlassTheme.textPrimary.opacity(0.92))
+                    .foregroundStyle(Theme.text1)
                 Spacer()
                 Text(fmt(value.wrappedValue))
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(GlassTheme.textMuted)
+                    .font(.system(size: 13, weight: .regular))
+                    .monospacedDigit()
+                    .tracking(0.2)
+                    .foregroundStyle(Theme.text2)
             }
-            GlassTrackSlider(value: value, range: range)
+            MinimalTrackSlider(value: value, range: range, detentStep: step)
         }
     }
 

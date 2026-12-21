@@ -187,6 +187,15 @@ def main():
     assert len(nums) == 780
     print("[PASS] 780 neural highlight weights verified.")
 
+    # 8. Claude v3.3 low-saturation UI aesthetic invariants
+    ui_swift = open(os.path.join(PROJ_DIR, "HDFCam", "ContentView.swift"), encoding="utf-8").read()
+    assert ".shadow(" not in ui_swift, "UI violation: drop shadows found in ContentView.swift!"
+    assert "rimGradient" not in ui_swift and "topSheen" not in ui_swift, "UI violation: legacy glossy border found!"
+    assert "design: .rounded" not in ui_swift and "design: .monospaced" not in ui_swift, "UI violation: mixed font designs found!"
+    font_sizes = {int(s) for s in re.findall(r"\.font\(\.system\(size:\s*(\d+)", ui_swift)}
+    assert font_sizes.issubset({11, 13, 15, 17}), f"UI violation: font sizes {font_sizes} exceed 4-tier scale {{11,13,15,17}}!"
+    print(f"[PASS] Claude v3.3 UI restraint invariants verified (0 shadows, 4-tier typography {sorted(font_sizes)}).")
+
 
 if __name__ == "__main__":
     main()

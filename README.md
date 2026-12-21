@@ -1,6 +1,6 @@
-# 柔光机 v3.2 (Gemini × Claude 实测标定与理光黑白全量恢复版)
+# 柔光机 v3.3 (Claude 低饱和光影审美 × 联合实测标定版)
 
-面向 **iPhone 17 Pro Max (iOS 18+)** 的广色域 Display P3 自适应 HDR 光学柔光与单色相机，完整包含 **理光（Ricoh GR IV HDF / GR IV Monochrome）** 与 **天芬（Tiffen 五款电影柔光镜）** 的物理管线模拟（SwiftUI 液态暗色毛玻璃界面 + 全程 GPU 私有显存零拷贝 Metal 管线）。
+面向 **iPhone 17 Pro Max (iOS 18+ / iOS 26 原生 Liquid Glass)** 的广色域 Display P3 自适应 HDR 光学柔光与单色相机，完整包含 **理光（Ricoh GR IV HDF / GR IV Monochrome）** 与 **天芬（Tiffen 五款电影柔光镜）** 物理模拟，并按 Claude 低饱和中性炭灰审美重构为双浮层切向光影界面（全程 GPU 私有显存零拷贝 Metal 管线）。
 
 ## 核心管线（v3.2 联合实测核验定稿）
 

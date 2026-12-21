@@ -1,4 +1,4 @@
-name: 编译未签名 IPA (Empirical Verified v3.2)
+name: 编译未签名 IPA (Claude Aesthetic & Empirical v3.3)
 
 on:
   push:
@@ -33,12 +33,12 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Release-iphoneos/HDFCam.app Payload/
-          zip -qry HDFCam-3.2-EmpiricalVerified.ipa Payload
+          zip -qry HDFCam-3.3-ClaudeAesthetic.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HDFCam-3.2-EmpiricalVerified-ipa
-          path: HDFCam-3.2-EmpiricalVerified.ipa
+          name: HDFCam-3.3-ClaudeAesthetic-ipa
+          path: HDFCam-3.3-ClaudeAesthetic.ipa
 
       - name: 发布到 GitHub Releases
         env:
@@ -47,9 +47,9 @@ jobs:
           TAG="ipa-${GITHUB_REF_NAME//\//-}"
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
-              --title "柔光机 v3.2 (Gemini × Claude 实测标定与理光黑白恢复版)" \
-              --notes "iPhone 17 Pro Max 原生 Adaptive HDR + 理光 GR IV Monochrome 全量恢复 + 理光 HDF / 天芬五款光学柔光镜实测标定。"
-          gh release upload "$TAG" HDFCam-3.2-EmpiricalVerified.ipa --clobber
+              --title "柔光机 v3.3 (Claude 低饱和光影审美 × 实测标定版)" \
+              --notes "iPhone 17 Pro Max 原生 Adaptive HDR + 理光 GR IV Monochrome 全量恢复 + 天芬/理光实测标定 + Claude 低饱和炭灰切向光影界面。"
+          gh release upload "$TAG" HDFCam-3.3-ClaudeAesthetic.ipa --clobber
           gh release edit "$TAG" \
-            --title "柔光机 v3.2 (Gemini × Claude 实测标定与理光黑白全量恢复版)" \
-            --notes "柔光机 v3.2（构建 ${GITHUB_SHA::7}）：1) 全量恢复理光 GR IV Monochrome（6 档实测预设、590nm 红滤镜、原生 Display P3 光谱根多项式 ΔL*=2.87、ProRAW boost=0/LTM=0 真场景线性与 Photonic HEIC 双路径影调曲线、动态种子传感器颗粒、纯正 SDR 单色导出，支持与 HDF 或天芬自由混叠）；2) 理光 GR IV HDF 波动光学核蒸馏（误差 1.97%）+ 天芬五款光学柔光镜 Toyo 暗房基准标定（Black Pro-Mist 与 Glimmerglass 全四档实测，Pearlescent / Black Satin / Pure Satin 高档实测+低档幂律外推）+ 标定白 Wc=1.0, β=0.25 光瓣防过爆映射。"
+            --title "柔光机 v3.3 (Claude 低饱和光影审美 × 实测标定版)" \
+            --notes "柔光机 v3.3（构建 ${GITHUB_SHA::7}）：1) 采纳 Claude 审美诊断重构纯中性炭灰（#121212/#2D2D2D/#3A3A3A）低饱和主题，启用 iOS 26 原生 Liquid Glass / 0.5pt 切向菲涅尔上沿高光，去除伪背景光斑、全屏投影与冗余外层胶囊，唯一高亮留给 #EFEFEF 实心快门；2) 全量恢复理光 GR IV Monochrome（原生 P3 6项光谱根多项式 ΔL*=2.87、ProRAW boost=0/LTM=0 与 HEIC 双路径曲线、6档预设、590nm 红滤镜与动态传感器颗粒）；3) 理光 HDF 波动光学核蒸馏 + 天芬五款光学柔光镜 Toyo 暗房基准标定。"
