@@ -13,8 +13,8 @@ targets:
       path: HDFCam/Info.plist
       properties:
         CFBundleDisplayName: 柔光机
-        CFBundleShortVersionString: "1.1"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.2"
+        CFBundleVersion: "3"
         NSCameraUsageDescription: 用于实时预览和拍摄柔光效果照片
         NSPhotoLibraryAddUsageDescription: 用于把拍好的照片保存到相册
         UILaunchScreen: {}
@@ -27,6 +27,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.hdfcam.app
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "1.1"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "3"
         ENABLE_USER_SCRIPT_SANDBOXING: NO

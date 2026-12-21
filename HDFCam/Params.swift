@@ -29,10 +29,6 @@ struct GPUParams {
     var shoulderKnee: Float = 0.8
     var bw: Float = 0
     var shortSide: Float = 1000
-    // GR IV 黑白（理光 GR IV Monochrome 实测模型，见 ricoh-hdf-shader/mono）
-    var mono: Float = 0               // 1 = 开
-    var monoC: Float = 1, monoP: Float = 0.5, monoB: Float = 0, monoW: Float = 1   // 影调预设：斜率、支点、黑位、白位
-    var mw0: Float = 0, mw1: Float = 0, mw2: Float = 0, mw3: Float = 0, mw4: Float = 0, mw5: Float = 0  // 根多项式权重
     var pad0: Float = 0, pad1: Float = 0, pad2: Float = 0
 }
 
@@ -93,45 +89,11 @@ enum FilmStock: String, CaseIterable, Identifiable {
     var isBW: Bool { self == .hp5 }
 }
 
-// MARK: - GR IV 黑白影调（理光 Image Control 预设，按同场景样片逐点拟合）
-
-enum MonoTone: String, CaseIterable, Identifiable {
-    case off, standard, soft, hicon, grainy
-    var id: String { rawValue }
-
-    var name: String {
-        switch self {
-        case .off: return "关"
-        case .standard: return "标准"
-        case .soft: return "柔和"
-        case .hicon: return "高对比"
-        case .grainy: return "Grainy"
-        }
-    }
-
-    /// 引擎曲线之后的影调：支点 p 两侧的幂曲线，斜率 c，映射到 [b, w]
-    var tone: (c: Float, p: Float, b: Float, w: Float) {
-        switch self {
-        case .off, .standard: return (1.0, 0.5, 0.0, 1.0)
-        case .soft: return (0.86, 0.644, 0.041, 1.0)
-        case .hicon: return (3.85, 0.503, 0.027, 1.0)
-        case .grainy: return (3.065, 0.515, 0.059, 1.0)
-        }
-    }
-
-    /// 线性 sRGB → GR IV 黑白传感器读数：w·[r, g, b, √rg, √gb, √rb]
-    /// 光谱模型（硅吸收 × 630 nm 红外截止 × 590 nm 红滤镜），DPReview 真机色卡误差 1.8 L*
-    static let wDaylight: [Float] = [0.14934, 0.45162, 0.38163, -0.01017, 0.01964, 0.00793]
-    static let wDaylightRed: [Float] = [0.69248, 0.14392, -0.01557, 0.06895, 0.11488, -0.00465]
-}
-
 // MARK: - 用户可见的「风格」
 
 struct Look: Equatable {
     var hdf: Float = 0          // HDF 强度（1.0 ≈ GR f/2.8，0.4 ≈ f/8）
     var hdfWide: Float = 0      // HDF 宽光晕（0 = 按样张标定关闭，1 = 物理模型全量）
-    var mono: MonoTone = .off   // GR IV 黑白影调
-    var redFilter = false       // GR IV 黑白内置红滤镜
     var satin: Float = 0        // 黑丝绒档位 0 关 / 1=1/8 / 2=1/4 / 3=1/2 / 4=1
     var pearl: Float = 0        // 珠光档位
     var glimmer: Float = 0      // 微光档位
@@ -218,8 +180,7 @@ struct Look: Equatable {
         p.veilR = veil.x; p.veilG = veil.y; p.veilB = veil.z
 
         // 胶片
-        var (gSigma, gSize, gChroma) = stock.grain
-        if mono == .grainy && stock == .none { (gSigma, gSize, gChroma) = (0.10, 0.03, 0) }   // GR Grainy：细、强、不随亮度变
+        let (gSigma, gSize, gChroma) = stock.grain
         if stock != .none { soften = min(soften + 0.25, 0.75); softSigmaPct = max(softSigmaPct, gSize * 0.5) }
         p.soften = soften
         let softPx = pct(softSigmaPct)
@@ -230,16 +191,7 @@ struct Look: Equatable {
         p.splitAmt = tone
         p.hslAmt = hsl
         p.wbWarm = warm
-        p.bw = (stock.isBW || mono != .off) ? 1 : 0
-        if mono != .off {
-            let t = mono.tone
-            p.mono = 1
-            p.monoC = t.c; p.monoP = t.p; p.monoB = t.b; p.monoW = t.w
-            let w = redFilter ? MonoTone.wDaylightRed : MonoTone.wDaylight
-            p.mw0 = w[0]; p.mw1 = w[1]; p.mw2 = w[2]; p.mw3 = w[3]; p.mw4 = w[4]; p.mw5 = w[5]
-            // 黑白模式只做传感器 + 理光引擎曲线，不再叠加彩色胶片曲线、分离色调和人像 HSL
-            p.curveAmt = 0; p.splitAmt = 0; p.hslAmt = 0; p.wbWarm = 0
-        }
+        p.bw = stock.isBW ? 1 : 0
         p.shoulderKnee = knee
 
         p.grainAmt = gSigma * grain
@@ -314,11 +266,9 @@ enum Presets {
         Preset(id: "原片", look: Look()),
         Preset(id: "GR HDF", look: Look(hdf: 1.0)),
         Preset(id: "HDF 胶片", look: Look(hdf: 1.0, stock: .portra400, grain: 0.7, tone: 0.4)),
-        Preset(id: "HDF 黑白", look: Look(hdf: 1.0, mono: .standard)),
-        Preset(id: "HDF 黑白红滤", look: Look(hdf: 1.0, mono: .hicon, redFilter: true)),
         Preset(id: "HDF 夜景", look: Look(hdf: 1.0, hdfWide: 0.5, pointBoost: 1.2)),
-        Preset(id: "汉服逆光", look: Look(hdf: 0.5, satin: 2, stock: .portra160, grain: 1, tone: 1, hsl: 1, warm: 1)),
-        Preset(id: "汉服珠光", look: Look(pearl: 1, stock: .pro400h, grain: 1, tone: 1, hsl: 1, warm: 0.5, knee: 0.7)),
+        Preset(id: "黑丝绒逆光", look: Look(hdf: 0.5, satin: 2, stock: .portra160, grain: 1, tone: 1, hsl: 1, warm: 1)),
+        Preset(id: "珠光柔焦", look: Look(pearl: 1, stock: .pro400h, grain: 1, tone: 1, hsl: 1, warm: 0.5, knee: 0.7)),
         Preset(id: "夜景摆摊", look: Look(hdf: 1.0, glimmer: 1, stock: .portra800, grain: 1, tone: 0.6, warm: 1)),
         Preset(id: "白天外景", look: Look(hdf: 0.4, stock: .gold200, grain: 1, tone: 0.8, hsl: 0.5)),
         Preset(id: "CineStill", look: Look(hdf: 0.3, stock: .cinestill800t, grain: 1, tone: 0.7, warm: -1)),

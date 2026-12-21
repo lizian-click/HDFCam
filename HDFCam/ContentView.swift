@@ -169,19 +169,6 @@ struct ParamPanel: View {
                     row("天芬 微光", $camera.look.glimmer, 0...4) { gradeLabel($0) }
                     row("黑柔（对照）", $camera.look.bpm, 0...4) { gradeLabel($0) }
 
-                    section("GR IV 黑白")
-                    HStack {
-                        Text("影调").font(.footnote)
-                        Spacer()
-                        Picker("影调", selection: $camera.look.mono) {
-                            ForEach(MonoTone.allCases) { m in Text(m.name).tag(m) }
-                        }
-                        .pickerStyle(.menu)
-                    }
-                    if camera.look.mono != .off {
-                        Toggle("内置红滤镜（天空变暗、肤色变亮）", isOn: $camera.look.redFilter).font(.footnote)
-                    }
-
                     section("胶片")
                     HStack {
                         Text("片种").font(.footnote)
