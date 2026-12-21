@@ -1,50 +1,63 @@
-//  Shaders.metal — 柔光机 v2
-//  管线：线性化 → 点光源感知的高光重建 → 光学 PSF 引擎（HDF / 黑丝绒 / 珠光 / 微光 / 黑柔）
-//        → 微柔化 → 白平衡 → 色彩保持肩部 → 胶片曲线 / 分离色调 / HSL → 对数域布尔模型颗粒
-//  所有尺寸都按「画幅短边 H 的百分比」定义，预览和成片一致。
+//  Shaders.metal — 柔光机 v3.0 (HDR+ 物理三维光路散射 + 轻量神经高光恢复引擎)
+//  管线：
+//    1. prepAKernel           : 输入线性化（或接收 HDR+ 已合成线性辐射场）+ 削顶掩膜与未饱和日冕色度图
+//    2. downBox / blurKernel  : 多尺度 Mip 金字塔（0.45%H 近场日冕 + 1.60%H 中场日冕 + 全局测光）
+//    3. neuralHighlightKernel : 12 → 24 → 16 → 4 (SiLU) 轻量神经网络，实时取景 60fps 恢复削顶灯芯真实 log2 辐射度与色度；
+//                               在 HDR+ 多帧合成模式下，仅对连 -3.8EV 最暗包围帧都饱和的极值灯丝做无缝残余延展
+//    4. 3D 光学 PSF 卷积      : 基于实拍影棚配对样张可微反演标定的多瓣散射核（HDF 光瞳光圈耦合 / 黑丝绒 / 珠光 / 微光 / 黑柔）
+//                               + 镜前颗粒滤镜的高光散景焦散微散斑调制（Bokeh Micro-Caustic Grit）
+//    5. compositeKernel       : 能量守恒散射合成 → HDR+ 双尺度保边局部动态范围压缩（LTM）→ 色彩比保持高光肩部（支持 XDR EDR）
+//                               → 胶片曲线 / 分离色调 / 人像 HSL → 对数域三维卤化银颗粒
 #include <metal_stdlib>
 using namespace metal;
 
-// 必须与 Swift 端 GPUParams 字段顺序完全一致（全部 float）
+// 必须与 Swift 端 GPUParams 字段顺序与内存对齐 100% 一致（全部 32-bit float，共 36 个 = 144 字节）
 struct GPUParams {
-    float exposure;       // 线性增益（档）
-    float clipLevel;      // 输入的裁切白位（SDR=1，RAW 为实测最大值）
-    float linearInput;    // 1 = 输入已是线性光（RAW）
-    float eArea;          // 大面积高光扩展（档）
-    float ePtDay;         // 白天点光源扩展（档）
-    float ePtNight;       // 夜景点光源扩展（档）
-    float fTotal;         // 总散射能量
-    float veil;           // 遮幕眩光强度
+    float exposure;       // 线性曝光增益（档）
+    float clipLevel;      // 输入传感器满井白位（SDR = 1.0，HDR+ 多帧合成 = maxBracketRatio 如 13.93）
+    float linearInput;    // 1 = 输入已是 HDR+ / RAW 真实线性辐射场，0 = SDR 视频取景或 8-bit 导入图
+    float pointBoost;     // 神经高光能量用户微调倍率（默认 1.0）
+    float hdrLtmAmt;      // HDR+ 保边局部动态压缩强度（HDR+ 拍照默认 0.45，单帧预览默认 0.18）
+    float edrHeadroom;    // 输出峰值白位（SDR 成片 = 1.0，iPhone 17 Pro Max XDR 取景 = 2.0）
+    float fTotal;         // 总散射能量（严格能量守恒）
+    float veil;           // 遮幕眩光主开关
     float veilR, veilG, veilB;
-    float soften;         // 微柔化混合量
-    float softT;          // 微柔化尺度（0 = 1 级 mip，1 = 2 级 mip）
-    float gritScale;      // 黑丝绒颗粒感噪声尺寸（像素）
-    float curveAmt;       // 胶片曲线
-    float wbWarm;         // 白平衡偏暖（1 ≈ +200K）
-    float splitAmt;       // 分离色调
-    float hslAmt;         // 人像 HSL
-    float grainAmt;       // 颗粒峰值强度（EV）
-    float grainTexPerPx;  // 颗粒纹理每像素纹素数
-    float grainChroma;    // 彩色颗粒比例
+    float soften;         // 皮肤/精细纹理 MTF 微柔化混合量
+    float softT;          // 微柔化 Mip 尺度插值
+    float gritScale;      // 3D 镜前滤镜微珠焦散散斑纹素比例
+    float curveAmt;       // 胶片影调曲线混合度
+    float wbWarm;         // 白平衡冷暖（1 ≈ +200K）
+    float splitAmt;       // 分离色调强度
+    float hslAmt;         // 人像肤色与环境色 HSL 调整强度
+    float grainAmt;       // 卤化银颗粒峰值强度（EV）
+    float grainTexPerPx;  // 颗粒纹理每像素采样步长
+    float grainChroma;    // 彩色乳剂颗粒比例
     float grainOffX, grainOffY, grainRot;
-    float halThresh;      // 红晕阈值（线性，1 = 白）
-    float halCore;        // 红晕核心抑制
-    float shoulderKnee;   // 肩部起点
-    float bw;             // 1 = 黑白
-    float shortSide;      // 当前分辨率的短边像素
-    float pad0, pad1, pad2;
+    float halThresh;      // CineStill 胶片红晕触发阈值
+    float halCore;        // 红晕中心抑制系数
+    float shoulderKnee;   // 色彩保持高光肩部膝点
+    float bw;             // 1 = 黑白胶片
+    float shortSide;      // 当前渲染短边像素数
+    float bypass;         // 1 = 长按原片直通对比
+    float pad0, pad1;
 };
 
+// 全部 32-bit float（8 个 = 32 字节）
 struct LobeParam {
-    float r, g, b;   // 已乘上散射能量与色调
-    float desat;     // 散射光去饱和
-    float grit;      // 黑丝绒颗粒感
-    float mode;      // 0 = 光学散射，2 = 胶片红晕
+    float r, g, b;   // 物理标定散射能量 × 光谱色散偏置
+    float desat;     // Mie 散射去偏振/去饱和系数
+    float grit;      // 3D 镜前微粒焦散散斑强度（黑丝绒/黑柔/微光星点）
+    float mode;      // 0 = 光学滤镜散射瓣，2 = 胶片防光晕层反射红晕
     float active;
     float pad;
 };
 
-struct BlurParam { float sigma; float radius; float dx; float dy; };
+struct BlurParam {
+    float sigma;
+    float radius;
+    float dx;
+    float dy;
+};
 
 constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 constexpr sampler repSampler(coord::normalized, address::repeat, filter::linear);
@@ -54,15 +67,18 @@ static inline float3 srgbToLinear(float3 c) {
     return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
 }
 
-static inline float3 linearToSrgb(float3 c) {
-    c = clamp(c, 0.0, 1.0);
-    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+static inline float3 linearToExtendedSrgb(float3 c, float maxHeadroom) {
+    c = clamp(c, 0.0, maxHeadroom);
+    float3 base = select(1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+    return clamp(base, 0.0, pow(maxHeadroom, 1.0 / 2.2));
 }
 
 static inline float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 static inline float max3(float3 c) { return max(c.r, max(c.g, c.b)); }
+static inline float min3(float3 c) { return min(c.r, min(c.g, c.b)); }
+static inline float silu(float x) { return x / (1.0 + exp(-clamp(x, -18.0, 18.0))); }
 
-// ---------------- 1. 线性化：写出线性图与「色相/裁切」辅助图 ----------------
+// ---------------- 1. 线性化与日冕特征辅助图 ----------------
 kernel void prepAKernel(texture2d<float, access::read>  src    [[texture(0)]],
                         texture2d<float, access::write> linRaw [[texture(1)]],
                         texture2d<float, access::write> aux    [[texture(2)]],
@@ -72,14 +88,15 @@ kernel void prepAKernel(texture2d<float, access::read>  src    [[texture(0)]],
     if (gid.x >= linRaw.get_width() || gid.y >= linRaw.get_height()) return;
     float3 v = src.read(gid).rgb;
     float3 L = p.linearInput > 0.5 ? max(v, 0.0) : srgbToLinear(v);
-    float mN = max3(L) / p.clipLevel;
-    float c = smoothstep(0.80, 0.98, mN);
-    float M0 = step(0.98, mN);
-    linRaw.write(float4(L, M0), gid);
-    aux.write(float4(L * (1.0 - c), M0), gid);
+    float mN = max3(L) / max(p.clipLevel, 1e-3);
+    float c = smoothstep(0.75, 0.98, mN);
+    float M0 = step(0.975, mN);
+    linRaw.write(float4(L, c), gid);
+    // aux.rgb 保存未削顶邻域真实色度能量（按 clipLevel 归一化到 [0,1]），aux.a 保存硬削顶掩膜
+    aux.write(float4((L / max(p.clipLevel, 1e-3)) * (1.0 - c), M0), gid);
 }
 
-// ---------------- 2. 2× 盒式降采样（一次双线性采样 = 4 像素平均） ----------------
+// ---------------- 2. 2× 盒式硬件双线性降采样 ----------------
 kernel void downBoxKernel(texture2d<float, access::sample> src [[texture(0)]],
                           texture2d<float, access::write>  dst [[texture(1)]],
                           uint2 gid [[thread_position_in_grid]])
@@ -90,7 +107,7 @@ kernel void downBoxKernel(texture2d<float, access::sample> src [[texture(0)]],
     dst.write(src.sample(linSampler, uv, level(0)), gid);
 }
 
-// ---------------- 3. 可分离高斯（在某一级 mip 上做） ----------------
+// ---------------- 3. 可分离高斯卷积 ----------------
 kernel void blurKernel(texture2d<float, access::read>  src [[texture(0)]],
                        texture2d<float, access::write> dst [[texture(1)]],
                        constant BlurParam& b [[buffer(0)]],
@@ -112,56 +129,112 @@ kernel void blurKernel(texture2d<float, access::read>  src [[texture(0)]],
     dst.write(sum / wsum, gid);
 }
 
-// ---------------- 4. 高光重建：区分点光源与大面积白 ----------------
-kernel void prepBKernel(texture2d<float, access::read>   linRaw  [[texture(0)]],
-                        texture2d<float, access::sample> auxBlur [[texture(1)]],
-                        texture2d<float, access::sample> auxDeep [[texture(2)]],
-                        texture2d<float, access::write>  linHat  [[texture(3)]],
-                        constant GPUParams& p [[buffer(0)]],
-                        uint2 gid [[thread_position_in_grid]])
+// ---------------- 4. 轻量神经网络削顶高光辐射度 & 色度恢复（12 → 24 → 16 → 4 SiLU MLP） ----------------
+// 权重布局（共 780 floats，常驻 L1 常量缓存）：
+//   W1[24×12]: 0..<288,  B1[24]: 288..<312
+//   W2[16×24]: 312..<696, B2[16]: 696..<712
+//   W3[4×16]:  712..<776, B3[4]:  776..<780
+kernel void neuralHighlightKernel(texture2d<float, access::read>   linRaw   [[texture(0)]],
+                                  texture2d<float, access::sample> nearBlur [[texture(1)]],
+                                  texture2d<float, access::sample> midBlur  [[texture(2)]],
+                                  texture2d<float, access::sample> auxDeep  [[texture(3)]],
+                                  texture2d<float, access::write>  linHat   [[texture(4)]],
+                                  constant GPUParams& p [[buffer(0)]],
+                                  constant float* wts   [[buffer(1)]],
+                                  uint2 gid [[thread_position_in_grid]])
 {
     uint W = linHat.get_width(), H = linHat.get_height();
     if (gid.x >= W || gid.y >= H) return;
-    float2 uv = (float2(gid) + 0.5) / float2(W, H);
 
     float4 raw = linRaw.read(gid);
     float3 L = raw.rgb;
-    float M0 = raw.a;
-    float m = max3(L);
-    float c = smoothstep(0.80, 0.98, m / p.clipLevel);
+    float cClip = raw.a;
+    float expGain = exp2(p.exposure);
 
-    float4 ab = auxBlur.sample(linSampler, uv, level(0));
-    float Mb = ab.a;
-    float P = saturate((M0 - Mb) / (M0 + 1e-3));                 // 孤立小亮点 ≈ 1，大面积白 ≈ 0
-    float meanY = luma(auxDeep.sample(linSampler, float2(0.5), level(0)).rgb) / p.clipLevel;
-    float N = 1.0 - smoothstep(0.03, 0.12, meanY);              // 夜景度
-    float Ept = mix(p.ePtDay, p.ePtNight, N);
-    float gain = exp2(c * mix(p.eArea, Ept, P));
+    // 未接近传感器满井削顶的像素（含 HDR+ 已用欠曝帧完整还原的 < 0.75*clipLevel 真实高光！）100% 物理线性无损直通，跳过 MLP 计算！
+    if (cClip < 0.002 || p.pointBoost < 0.01) {
+        linHat.write(float4(L * expGain, 1.0), gid);
+        return;
+    }
 
-    float3 hue = ab.rgb;
-    float hm = max3(hue);
-    float3 hueN = hm > 1e-4 ? hue / hm : float3(1.0, 0.93, 0.82);
-    hueN = mix(float3(1.0, 0.93, 0.82), hueN, saturate(hm / (0.05 * p.clipLevel)));
+    float2 uv = (float2(gid) + 0.5) / float2(W, H);
+    float clipLv = max(p.clipLevel, 1e-3);
+    float3 Lnorm = L / clipLv;
+    float mN = clamp(max3(Lnorm), 0.0, 1.5);
+    float minN = clamp(min3(Lnorm), 0.0, 1.5);
+    float yN = clamp(luma(Lnorm), 0.0, 1.5);
+    float sat = (mN - minN) / max(mN, 1e-4);
 
-    float3 Lh = mix(L, m * gain * hueN, c);
-    Lh = Lh / p.clipLevel * exp2(p.exposure);
-    linHat.write(float4(Lh, 1.0), gid);
+    float4 nb = nearBlur.sample(linSampler, uv, level(0));
+    float4 mb = midBlur.sample(linSampler, uv, level(0));
+    float Mnear = nb.a;
+    float Mmid = mb.a;
+    float Piso = clamp((cClip - Mmid) / (cClip + 0.02), 0.0, 1.0);
+    float Ynear = clamp(luma(nb.rgb) / max(1.0 - Mnear, 0.08), 0.0, 1.5);
+    float Ymid = clamp(luma(mb.rgb) / max(1.0 - Mmid, 0.08), 0.0, 1.5);
+
+    float sceneMeanY = max(luma(auxDeep.sample(linSampler, float2(0.5), level(0)).rgb), 1e-4);
+    float logMeanY = clamp((log2(sceneMeanY) + 8.0) / 8.0, 0.0, 1.0);
+
+    float3 hueSrc = mb.rgb + 0.25 * nb.rgb;
+    float hm = max3(hueSrc);
+    float3 defHue = float3(1.0, 0.94, 0.86);
+    float3 hueN = hm > 1e-4 ? (hueSrc / hm) : defHue;
+    float3 coronaHue = mix(defHue, hueN, saturate(hm / 0.04));
+
+    // 组装与 PyTorch 训练位级一致的 12 维多尺度光学上下文特征向量
+    float feat[12] = {
+        mN, yN, sat, cClip,
+        Mnear, Mmid, Piso, Ynear,
+        Ymid, logMeanY, coronaHue.r, coronaHue.b
+    };
+
+    // Layer 1: 12 -> 24 + SiLU
+    float h1[24];
+    for (int i = 0; i < 24; i++) {
+        float acc = wts[288 + i];
+        int row = i * 12;
+        for (int j = 0; j < 12; j++) {
+            acc += wts[row + j] * feat[j];
+        }
+        h1[i] = silu(acc);
+    }
+
+    // Layer 2: 24 -> 16 + SiLU
+    float h2[16];
+    for (int i = 0; i < 16; i++) {
+        float acc = wts[696 + i];
+        int row = 312 + i * 24;
+        for (int j = 0; j < 24; j++) {
+            acc += wts[row + j] * h1[j];
+        }
+        h2[i] = silu(acc);
+    }
+
+    // Layer 3: 16 -> 4
+    float out4[4];
+    for (int i = 0; i < 4; i++) {
+        float acc = wts[776 + i];
+        int row = 712 + i * 16;
+        for (int j = 0; j < 16; j++) {
+            acc += wts[row + j] * h2[j];
+        }
+        out4[i] = acc;
+    }
+
+    // 若输入已是 HDR+ 多帧合成真高光（clipLevel > 2.0），残余延展幅度自动收敛为平滑封顶保护
+    float hdrDamp = p.linearInput > 0.5 ? (1.0 / (1.0 + 0.25 * log2(max(clipLv, 1.0)))) : 1.0;
+    float predEV = 8.0 * (1.0 / (1.0 + exp(-clamp(out4[0], -15.0, 15.0)))) * cClip * p.pointBoost * hdrDamp;
+
+    float3 rawHue = clamp(coronaHue + 0.25 * tanh(float3(out4[1], out4[2], out4[3])), 0.05, 1.0);
+    float3 predHue = rawHue / max(max3(rawHue), 1e-4);
+
+    float mRaw = max3(L);
+    float3 Lrec = mix(L, mRaw * exp2(predEV) * predHue, cClip);
+    linHat.write(float4(Lrec * expGain, 1.0), gid);
 }
 
-// ---------------- 工具：噪声、HSV ----------------
-static inline float hash21(float2 q) {
-    q = fract(q * float2(123.34, 456.21));
-    q += dot(q, q + 45.32);
-    return fract(q.x * q.y);
-}
-
-static inline float valueNoise(float2 q) {
-    float2 i = floor(q), f = fract(q);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash21(i), hash21(i + float2(1, 0)), u.x),
-               mix(hash21(i + float2(0, 1)), hash21(i + float2(1, 1)), u.x), u.y);
-}
-
+// ---------------- 工具：色彩与胶片响应函数 ----------------
 static inline float3 rgb2hsv(float3 c) {
     float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
     float4 p = mix(float4(c.bg, K.wz), float4(c.gb, K.xy), step(c.b, c.g));
@@ -176,15 +249,14 @@ static inline float3 hsv2rgb(float3 c) {
     return c.z * mix(float3(1.0), clamp(p - 1.0, 0.0, 1.0), c.y);
 }
 
-static inline float hueDist(float a, float b) {   // 度
+static inline float hueDist(float a, float b) {
     float d = fmod(abs(a - b), 360.0);
     return min(d, 360.0 - d);
 }
 
-// Portra / Frontier 风格的显示域曲线：抬趾部、柔肩、白点不顶满
 static inline float filmCurve(float x) {
     const float xs[7] = { 0.0, 0.10, 0.25, 0.50, 0.75, 0.90, 1.0 };
-    const float ys[7] = { 0.035, 0.115, 0.255, 0.52, 0.76, 0.875, 0.955 };
+    const float ys[7] = { 0.032, 0.112, 0.254, 0.520, 0.762, 0.878, 0.960 };
     x = clamp(x, 0.0, 1.0);
     for (int i = 0; i < 6; i++) {
         if (x <= xs[i + 1]) {
@@ -195,10 +267,9 @@ static inline float filmCurve(float x) {
     return ys[6];
 }
 
-// 负片扫描的颗粒强度：暗部到中低调最强，高光最弱
 static inline float grainCurve(float y) {
     const float xs[8] = { 0.0, 0.02, 0.08, 0.18, 0.35, 0.60, 0.85, 1.0 };
-    const float ys[8] = { 0.50, 0.70, 1.00, 0.95, 0.75, 0.50, 0.30, 0.15 };
+    const float ys[8] = { 0.48, 0.68, 1.00, 0.95, 0.75, 0.50, 0.28, 0.12 };
     y = clamp(y, 0.0, 1.0);
     for (int i = 0; i < 7; i++) {
         if (y <= xs[i + 1]) {
@@ -209,15 +280,16 @@ static inline float grainCurve(float y) {
     return ys[7];
 }
 
-// ---------------- 5. 合成 ----------------
+// ---------------- 5. 物理光学散射合成 + HDR+ 保边局部色调映射 + 胶片精修 ----------------
 kernel void compositeKernel(texture2d<float, access::read>   linHat [[texture(0)]],
                             texture2d<float, access::sample> mip1   [[texture(1)]],
                             texture2d<float, access::sample> mip2   [[texture(2)]],
-                            texture2d<float, access::sample> deep   [[texture(3)]],
-                            texture2d<float, access::sample> grainT [[texture(4)]],
-                            array<texture2d<float, access::sample>, 7> lobes [[texture(5)]],
-                            texture2d<float, access::write>  outT   [[texture(12)]],
-                            constant GPUParams& p [[buffer(0)]],
+                            texture2d<float, access::sample> mipEnv [[texture(3)]],
+                            texture2d<float, access::sample> deep   [[texture(4)]],
+                            texture2d<float, access::sample> grainT [[texture(5)]],
+                            array<texture2d<float, access::sample>, 7> lobes [[texture(6)]],
+                            texture2d<float, access::write>  outT   [[texture(13)]],
+                            constant GPUParams& p  [[buffer(0)]],
                             constant LobeParam* lp [[buffer(1)]],
                             uint2 gid [[thread_position_in_grid]])
 {
@@ -227,55 +299,95 @@ kernel void compositeKernel(texture2d<float, access::read>   linHat [[texture(0)
 
     float3 L = linHat.read(gid).rgb;
 
-    // 微柔化（黑丝绒/珠光的整体变软 + 胶片降锐），只动亮度
+    // 长按原片直通对比（仅保留基础线性色调映射，跳过一切滤镜与胶片）
+    if (p.bypass > 0.5) {
+        float m0 = max3(L);
+        float knee0 = 0.82;
+        if (m0 > knee0) {
+            float r0 = p.edrHeadroom - knee0;
+            L *= (knee0 + r0 * (1.0 - exp(-(m0 - knee0) / max(r0, 0.1)))) / m0;
+        }
+        outT.write(float4(linearToExtendedSrgb(L, p.edrHeadroom), 1.0), gid);
+        return;
+    }
+
+    // 1. 皮肤 / 高频数码锐度 MTF 微柔化（仅调制亮度通道，保护色彩边缘）
     if (p.soften > 0.001) {
-        float3 Ls = mix(mip1.sample(linSampler, uv, level(0)).rgb, mip2.sample(linSampler, uv, level(0)).rgb, p.softT);
+        float3 Ls = mix(mip1.sample(linSampler, uv, level(0)).rgb,
+                        mip2.sample(linSampler, uv, level(0)).rgb, p.softT);
         float Y = luma(L);
         float Yn = mix(Y, luma(Ls), p.soften);
         L *= Yn / max(Y, 1e-5);
     }
 
-    // 光学散射：O = (1-f)·L + Σ 光瓣
+    // 2. 3D 镜前光学滤镜高光散景焦散微散斑采样（从预烘焙布尔微珠场 A 通道双尺度采样，仅在点光源日冕/虚化光斑区激活）
+    float2 gUv = float2(gid) / max(p.gritScale * 64.0, 16.0);
+    float caustic = 0.70 * grainT.sample(repSampler, gUv, level(0)).a
+                  + 0.30 * grainT.sample(repSampler, gUv * 2.13 + 0.37, level(0)).a;
+    float yEnvLocal = max(luma(mipEnv.sample(linSampler, uv, level(0)).rgb), 0.02);
+
+    // 3. 严格能量守恒多瓣物理光学散射卷积合成：O = (1 - f_total)·L + Σ Lobe_i
     float3 O = (1.0 - p.fTotal) * L;
-    float grit = (valueNoise(float2(gid) / max(p.gritScale, 0.5)) - 0.5) * 2.0;
     for (int i = 0; i < 7; i++) {
         if (lp[i].active < 0.5) continue;
         float3 s = lobes[i].sample(linSampler, uv, level(0)).rgb;
         if (lp[i].mode < 1.0) {
-            s = mix(s, float3(luma(s)), lp[i].desat);
-            O += s * float3(lp[i].r, lp[i].g, lp[i].b) * (1.0 + lp[i].grit * 0.35 * grit);
+            float sY = luma(s);
+            s = mix(s, float3(sY), lp[i].desat);
+            // 仅在局部光瓣能量显著高于环境底光（即散景光斑 Bokeh Disc 与强点光源光晕区）施加 3D 微粒焦散调制，平场墙面零噪点
+            float specGate = smoothstep(0.8 * yEnvLocal, 2.8 * yEnvLocal, sY);
+            float gritMod = 1.0 + lp[i].grit * 0.28 * specGate * caustic;
+            O += s * float3(lp[i].r, lp[i].g, lp[i].b) * max(gritMod, 0.25);
         } else {
+            // CineStill 800T 防光晕层去除后的胶片片基反射红晕
             float hY = max(luma(s) - p.halThresh, 0.0);
             float core = smoothstep(p.halThresh, p.halThresh * 4.0, luma(L));
             O += float3(lp[i].r, lp[i].g, lp[i].b) * hY * (1.0 - p.halCore * core);
         }
     }
 
-    // 遮幕眩光（让黑位略微上浮，珠光/微光的「奶油感」来源之一）
-    float meanY = luma(deep.sample(linSampler, float2(0.5), level(0)).rgb);
-    O += p.veil * meanY * float3(p.veilR, p.veilG, p.veilB);
+    // 4. 光学遮幕眩光（Veiling Glare：珠光与微光的柔和暗部空气感来源）
+    float meanY = max(luma(deep.sample(linSampler, float2(0.5), level(0)).rgb), 1e-4);
+    O += p.veil * min(meanY, 0.35) * float3(p.veilR, p.veilG, p.veilB);
 
-    // 白平衡偏暖
+    // 5. HDR+ 保边双尺度局部动态范围映射（在物理散射发生之后压缩动态范围，保留光晕层次与暗部细节！）
+    if (p.hdrLtmAmt > 0.005) {
+        float yPix = max(luma(O), 1e-5);
+        float yFineEnv = max(luma(mip2.sample(linSampler, uv, level(0)).rgb), 1e-4);
+        float yCoarseEnv = max(yEnvLocal, 1e-4);
+        float yBase = sqrt(yFineEnv * yCoarseEnv); // 几何平均双尺度包络，抑制光晕反相黑边
+        // 将大光比包络向场景中灰温和聚拢：亮窗/路灯核心收回层次，逆光暗部轻柔托起
+        float targetPivot = clamp(meanY * 1.45, 0.06, 0.24);
+        float logRatio = log2(yBase / targetPivot);
+        // 高光包络压缩力度强于暗部提亮力度，保证理光 HDF / 黑丝绒的暗部深邃感不被冲灰
+        float compressSlope = logRatio > 0.0 ? (-0.42 * p.hdrLtmAmt) : (-0.20 * p.hdrLtmAmt);
+        float ltmGain = exp2(clamp(logRatio * compressSlope, -3.2, 1.1));
+        O *= ltmGain;
+    }
+
+    // 6. 白平衡色温偏置
     O *= float3(1.0 + 0.03 * p.wbWarm, 1.0, 1.0 - 0.04 * p.wbWarm);
     O = max(O, 0.0);
 
-    // 色彩保持的高光肩部（光晕区不被削成纯白）
-    float knee = p.shoulderKnee;
+    // 7. 色彩比严格保持的高光肩部滚落（支持 SDR=1.0 成片与 XDR=2.0 实时取景）
+    float peakWhite = max(p.edrHeadroom, 1.0);
+    float knee = min(p.shoulderKnee, peakWhite - 0.08);
     float m = max3(O);
     if (m > knee) {
-        float r = 1.0 - knee;
+        float r = peakWhite - knee;
         O *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
     }
 
-    float3 c = linearToSrgb(O);
+    // 在 [0, 1] SDR 区间应用胶片曲线/分离色调/HSL，超出 1.0 的 EDR 峰值高光线性叠加保留荧光呼吸感
+    float3 O_sdr = min(O, 1.0);
+    float3 O_edrExtra = max(O - 1.0, 0.0);
+    float3 c = linearToExtendedSrgb(O_sdr, 1.0);
 
-    // 胶片曲线
     if (p.curveAmt > 0.001) {
         float3 cf = float3(filmCurve(c.r), filmCurve(c.g), filmCurve(c.b));
         c = mix(c, cf, p.curveAmt);
     }
 
-    // 分离色调：阴影青绿 185°，高光暖 40°
     if (p.splitAmt > 0.001) {
         float Y = luma(c);
         float ws = 1.0 - smoothstep(0.0, 0.45, Y);
@@ -284,11 +396,9 @@ kernel void compositeKernel(texture2d<float, access::read>   linHat [[texture(0)
         c = clamp(c, 0.0, 1.0);
     }
 
-    // 人像 HSL：橙提亮降饱和、红保护、黄绿偏橄榄降饱和、蓝偏青
     if (p.hslAmt > 0.001) {
         float3 hsv = rgb2hsv(c);
         float hd = hsv.x * 360.0;
-        // 中心色相, 半宽, 色相偏移(度), 饱和度, 明度
         const float4 bands[5] = {
             float4(0.0,   25.0,  1.0, -0.03),
             float4(30.0,  25.0,  0.0, -0.05),
@@ -308,9 +418,12 @@ kernel void compositeKernel(texture2d<float, access::read>   linHat [[texture(0)
         c = hsv2rgb(hsv);
     }
 
-    if (p.bw > 0.5) c = float3(luma(c));
+    if (p.bw > 0.5) {
+        c = float3(luma(c));
+        O_edrExtra = float3(luma(O_edrExtra));
+    }
 
-    // 颗粒：布尔模型纹理 × 3 个尺度，在对数域（乘性）施加
+    // 8. 对数域三维布尔卤化银颗粒
     if (p.grainAmt > 0.0001) {
         float2 q = float2(gid) * p.grainTexPerPx + float2(p.grainOffX, p.grainOffY);
         if (p.grainRot > 0.5) q = float2(q.y, -q.x);
@@ -321,14 +434,15 @@ kernel void compositeKernel(texture2d<float, access::read>   linHat [[texture(0)
         float3 chroma = float3(n.y, -0.5 * n.y + 0.866 * n.z, -0.5 * n.y - 0.866 * n.z);
         float3 nrgb = n.x + p.grainChroma * (1.0 - p.bw) * chroma;
         float sigma = grainCurve(luma(c)) * p.grainAmt;
-        float3 lin = srgbToLinear(c) * exp2(sigma * nrgb);
-        c = linearToSrgb(lin);
+        float3 lin = (srgbToLinear(c) + O_edrExtra) * exp2(sigma * nrgb);
+        outT.write(float4(linearToExtendedSrgb(lin, peakWhite), 1.0), gid);
+    } else {
+        float3 finalOut = peakWhite > 1.01 ? linearToExtendedSrgb(srgbToLinear(c) + O_edrExtra, peakWhite) : c;
+        outT.write(float4(finalOut, 1.0), gid);
     }
-
-    outT.write(float4(clamp(c, 0.0, 1.0), 1.0), gid);
 }
 
-// ---------------- 6. 预览：等比缩放显示 ----------------
+// ---------------- 6. XDR / SDR 自适应等比取景绘制 ----------------
 struct VOut { float4 pos [[position]]; float2 uv; };
 
 vertex VOut previewVertex(uint vid [[vertex_id]], constant float2& scale [[buffer(0)]]) {

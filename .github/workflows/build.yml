@@ -1,8 +1,11 @@
-name: 编译未签名 IPA
+name: 编译未签名 IPA (HDR+ v2.0)
 
 on:
   push:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -16,20 +19,33 @@ jobs:
       - name: 生成 Xcode 工程
         run: xcodegen generate
 
-      - name: 编译
+      - name: 编译 Release (iOS 17+ / iPhone 17 Pro Max Metal)
         run: |
           xcodebuild -project HDFCam.xcodeproj -target HDFCam -configuration Release \
             -sdk iphoneos SYMROOT="$PWD/build" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build
 
-      - name: 打包 IPA
+      - name: 打包未签名 IPA
         run: |
           mkdir -p Payload
           cp -R build/Release-iphoneos/HDFCam.app Payload/
-          zip -qry HDFCam.ipa Payload
+          zip -qry HDFCam-2.0-HDRPlus.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HDFCam-ipa
-          path: HDFCam.ipa
+          name: HDFCam-2.0-HDRPlus-ipa
+          path: HDFCam-2.0-HDRPlus.ipa
+
+      - name: 发布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ipa-${GITHUB_REF_NAME//\//-}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+              --title "柔光机 Pro v2.0 HDR+（$GITHUB_REF_NAME）" \
+              --notes "iPhone 17 Pro Max 专属多帧 HDR+ 物理光学柔光相机未签名 IPA。可用 AltStore / Sideloadly / 爱思助手 / Feather 自签安装。"
+          gh release upload "$TAG" HDFCam-2.0-HDRPlus.ipa --clobber
+          gh release edit "$TAG" \
+            --notes "柔光机 Pro v2.0 HDR+（构建 ${GITHUB_SHA::7}）：多帧曝光包围 HDR+ 线性合成 + PyTorch 可微光学标定（理光 HDF / 天芬黑丝绒 / 珠光 / 微光 / 黑柔）+ 780 参数轻量神经高光恢复引擎。"

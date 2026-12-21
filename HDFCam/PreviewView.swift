@@ -2,20 +2,31 @@ import SwiftUI
 import UIKit
 import QuartzCore
 
-/// 用 CAMetalLayer 直接显示，相机线程可直接往里画
+/// iPhone 17 Pro Max XDR OLED 扩展动态范围（EDR 16-bit Float）直通取景层
+/// 支持点击对焦测光 + 长按对比无滤镜原片
 final class MetalPreviewUIView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
     var onTap: ((CGFloat, CGFloat) -> Void)?
-    /// 画面宽高比（宽/高），竖屏 4:3 照片为 0.75
+    var onHoldBypass: ((Bool) -> Void)?
     var imageAspect: CGFloat = 3.0 / 4.0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
-        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.pixelFormat = .rgba16Float
+        metalLayer.wantsExtendedDynamicRangeContent = true
+        if let cs = CGColorSpace(name: CGColorSpace.extendedSRGB) {
+            metalLayer.colorspace = cs
+        }
         metalLayer.framebufferOnly = true
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        addGestureRecognizer(tap)
+
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
+        press.minimumPressDuration = 0.22
+        addGestureRecognizer(press)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -41,6 +52,17 @@ final class MetalPreviewUIView: UIView {
         guard rect.contains(p) else { return }
         onTap?((p.x - rect.minX) / rect.width, (p.y - rect.minY) / rect.height)
     }
+
+    @objc private func longPressed(_ g: UILongPressGestureRecognizer) {
+        switch g.state {
+        case .began:
+            onHoldBypass?(true)
+        case .ended, .cancelled, .failed:
+            onHoldBypass?(false)
+        default:
+            break
+        }
+    }
 }
 
 struct CameraPreview: UIViewRepresentable {
@@ -54,6 +76,9 @@ struct CameraPreview: UIViewRepresentable {
         v.onTap = { u, w in
             camera.focus(u: u, v: w)
             onTap(CGPoint(x: u, y: w))
+        }
+        v.onHoldBypass = { hold in
+            camera.setBypass(hold)
         }
         return v
     }
