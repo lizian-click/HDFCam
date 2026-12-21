@@ -1,24 +1,17 @@
-# 柔光机 Pro v2.0 (HDFCam HDR+ Physical Optical Engine)
+# 柔光机 v3.0 (Apple iPhone 17 Pro Max Native P3 HDR × 理光/天芬纯物理光学引擎)
 
-专为 **iPhone 17 Pro Max** 打造的多帧计算摄影（HDR+）与第一性原理三维光学柔光相机（SwiftUI + 纯 Metal 3 计算管线）。
+基于 **iPhone 17 Pro Max 原生相机色彩与 HDR 底层链路** 构建的纯粹光学柔光镜相机（SwiftUI 液态暗色高斯毛玻璃界面 + 纯 Metal 3 计算管线）。
 
-## 核心架构革新（v1.2 → v2.0 HDR+）
+## 核心特性
 
-1. **iPhone 17 Pro Max 独立物理镜头直驱与硬件多帧 HDR+ 引擎（`HDRPlus.metal` / `HDRPlusMerger.swift`）**
-   - 直接调度三颗独立物理后置镜头（`0.5×` 13mm f/2.2、`1×/2×` 24mm/48mm f/1.78 传感器光学裁切、`4×/5×` 潜望长焦 f/2.8），绕开虚拟三摄对硬件曝光包围的封锁，开启传感器位移光学防抖包围连拍（`0 EV / -1.8 EV / -3.8 EV / +0.8 EV`）与 **24MP 高像素合成**。
-   - **曝光无关分级金字塔亚像素对齐**：`1/8` 粗搜索（全图 `±48 px` 防手抖）+ `1/2` 精细搜索与一维抛物线亚像素极值拟合（对齐精度 `~0.15 px`）。
-   - **空域 Wiener 抗鬼影与高光单调性门控融合**：暗部/中调按散粒+读出噪声模型进行多帧时域降噪；高光区依据 EXIF 真实物理曝光量（`ExposureTime × ISO`）由 `-1.8 EV` 与 `-3.8 EV` 欠曝帧无损接管高达 `+4 ~ +5 档`（线性 `16× ~ 32×`）的真实未削顶灯芯辐射度与色彩。
-   - **LTM 前置真线性物理光学散射**：在进入双尺度保边局部动态范围压缩（HDR+ Local Tone Mapping）**之前**，直接在高动态线性辐射场上执行光学 PSF 卷积，从物理源头复现“高光呼吸溢散、暗部铁黑通透”。
+1. **100% 原生 iPhone 17 Pro Max 色彩与 HDR Gain Map 链路**
+   - 默认走 **Apple Photonic Engine（Smart HDR 5 + Deep Fusion 24MP + P3_D65 广色域语义渲染）** 硬件采集，通过 `CIImageOption.expandToHDR` 无损展开为 **16-bit Float `Extended Linear Display P3`** 真实高动态线性辐射场（保留 `1.0× ~ 8.0×+` 原生硬件真高光能量，拒绝旧版篡改自动曝光与 sRGB 缩色域）。
+   - **零偏色、零灰雾物理铁律**：彻底剔除一切胶片模拟曲线、抬黑灰雾、HSL 偏色、分离色调与胶片颗粒；所有滤镜色散矢量严格按 Display P3 (D65) 亮度归一化（$\text{luma}_{\text{P3}} \equiv 1.0$），保证原生肤色、白平衡、暗部纯度与对比度 100% 原汁原味。
+   - **HDR Gain Map 同步光学散射导出**：导出 HEIC 时对内嵌 `hdrGainMapImage` 同步执行多瓣光学散射并完整保留 `{MakerApple}` 与 `{Exif}` 元数据，在 iPhone 17 Pro Max 系统相册中完美点亮 XDR 柔光晕圈。
 
-2. **实拍影棚配对样张 PyTorch 可微三维光学反演标定（`calibration/`）**
-   - **理光 GR IV HDF**：联合官网同机位对与 Digital Camera World **2600 万像素（4128×6192）未裁切实拍原图**反演双峰微弯月面衍射/折射核，并建立 **3D 光瞳径向墨滴密度积分定律** $S(N) = 0.28 + 0.72 \min(1.30, (2.8/N)^2)$，自动耦合物理镜头光圈或手动模拟 `f/1.4 ~ f/11` 收小光圈变弱效应。
-   - **天芬黑丝绒（Black Satin）/ 珠光（Pearlescent）/ 微光（Glimmerglass）/ 黑柔（Black Pro-Mist）**：基于 ProVideoCoalition 双场景影棚三脚架实拍组与 Tiffen 官方三联对照图，采用光流运动掩膜 + 背景自动曝光解耦可微拟合各滤镜的多尺度径向光瓣、光谱色散偏置、Mie 去饱和度与遮幕眩光，并内置 **3D 镜前微珠散景焦散散斑场（Bokeh Micro-Caustic Grit）**。
+2. **纯粹理光 (Ricoh) & 天芬 (Tiffen) 实拍可微标定光学阵列**
+   - **理光全系**：`GR IV HDF 标准`、`HDF 远场宽晕`，搭载 **3D 光瞳径向墨滴积分定律** $S(N) = 0.28 + 0.72 \min(1.30, (2.8/N)^2)$，自动耦合 `0.5× (f/2.2)`、`1×/2× (f/1.78)`、`4×/5× (f/2.8)` 物理镜头光圈或手动模拟 `f/1.4 ~ f/11`。
+   - **天芬全系（支持 `1/8 · 1/4 · 1/2 · 1` 无级与多镜片混叠）**：`黑丝绒 Black Satin`、`珠光 Pearlescent`、`微光 Glimmerglass`、`黑柔 Black Pro-Mist`、`柔缎 Pure Satin`，内置镜前微粒散景焦散散斑场。
 
-3. **60fps XDR 实时取景与老照片导入：780 参数轻量神经高光恢复网络（`NeuralHighlightWeights.swift`）**
-   - 针对实时取景视频流与相册 8-bit 导入图无多帧欠曝数据的痛点，在真实 RAW DNG 线性高动态场景集上训练 `12 → 24 (SiLU) → 16 (SiLU) → 4` 多尺度日冕上下文 MLP。
-   - 780 个浮点权重完全常驻 Apple A19 Pro GPU L1 常量缓存（单帧开销 `< 0.35 ms`），削顶高光对数辐射度误差从传统启发式的 `1.165 EV` 降至 **`0.585 EV`**（误差砍半），散射后光晕 PSNR 提升至 **`34.17 dB`**。
-   - 支持 **iPhone 17 Pro Max XDR OLED 扩展动态范围（EDR 16-bit Float）实时取景**、**相册 RAW/JPG 导入精修**、**长按原图直通对比** 以及 **10-bit Display P3 HEIC 无断层导出**。
-
-## 编译与安装
-
-推送到 GitHub 后，`.github/workflows/build.yml` 会在 `macos-latest` 上通过 XcodeGen 自动生成工程并编译未签名 `HDFCam-2.0-HDRPlus.ipa` 发布至 GitHub Releases，使用 AltStore / Sideloadly / Feather / 爱思助手自签即可安装至 iPhone 17 Pro Max。
+3. **液态暗色高斯毛玻璃光影界面**
+   - 深曜石底色 `#08080A` + 多层 `.ultraThinMaterial` 高斯背景模糊 + 顶部掠射镜面高光描边 + 胶囊套胶囊流体高亮与克制的微琥珀指示点。

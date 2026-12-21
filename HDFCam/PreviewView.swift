@@ -2,8 +2,7 @@ import SwiftUI
 import UIKit
 import QuartzCore
 
-/// iPhone 17 Pro Max XDR OLED 扩展动态范围（EDR 16-bit Float）直通取景层
-/// 支持点击对焦测光 + 长按对比无滤镜原片
+/// iPhone 17 Pro Max 广色域 Display P3 + XDR 扩展动态范围（EDR 16-bit Float）直通取景层
 final class MetalPreviewUIView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
@@ -13,11 +12,14 @@ final class MetalPreviewUIView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .black
+        backgroundColor = .clear
+        isOpaque = false
         metalLayer.pixelFormat = .rgba16Float
         metalLayer.wantsExtendedDynamicRangeContent = true
-        if let cs = CGColorSpace(name: CGColorSpace.extendedSRGB) {
-            metalLayer.colorspace = cs
+        if let p3 = CGColorSpace(name: CGColorSpace.extendedDisplayP3) {
+            metalLayer.colorspace = p3
+        } else if let srgb = CGColorSpace(name: CGColorSpace.extendedSRGB) {
+            metalLayer.colorspace = srgb
         }
         metalLayer.framebufferOnly = true
 
@@ -25,7 +27,7 @@ final class MetalPreviewUIView: UIView {
         addGestureRecognizer(tap)
 
         let press = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
-        press.minimumPressDuration = 0.22
+        press.minimumPressDuration = 0.20
         addGestureRecognizer(press)
     }
 

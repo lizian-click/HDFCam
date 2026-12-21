@@ -2,9 +2,10 @@ import Metal
 import QuartzCore
 import CoreVideo
 import CoreGraphics
+import CoreImage
+import UIKit
 import Foundation
 
-/// 某个光瓣使用的 mip 级别与双缓冲纹理
 final class BlurSlot {
     let level: Int
     let out: MTLTexture
@@ -16,7 +17,7 @@ final class BlurSlot {
     }
 }
 
-/// 一套按尺寸分配的中间纹理池（全程 rgba16Float 保留高动态线性辐射能量与 XDR EDR 余量）
+/// 全程 Extended Linear Display P3 16-bit Float 中间纹理池
 final class TextureSet {
     let width: Int
     let height: Int
@@ -29,7 +30,7 @@ final class TextureSet {
     let output: MTLTexture
     var auxNearSlot: BlurSlot?
     var auxMidSlot: BlurSlot?
-    var slots: [BlurSlot?] = Array(repeating: nil, count: 7)
+    var slots: [BlurSlot?] = Array(repeating: nil, count: 6)
 
     var shortSide: Float { Float(min(width, height)) }
 
@@ -91,7 +92,7 @@ final class Renderer {
     private let blur: MTLComputePipelineState
     private let composite: MTLComputePipelineState
     private let preview: MTLRenderPipelineState
-    private let grain: MTLTexture
+    private let causticTex: MTLTexture
     private let dummy: MTLTexture
     private let neuralWeightsBuf: MTLBuffer
     private var textureCache: CVMetalTextureCache?
@@ -126,7 +127,7 @@ final class Renderer {
         preview = pr
 
         guard let g = GrainTexture.make(device: device) else { return nil }
-        grain = g
+        causticTex = g
 
         let wData = NeuralHighlightWeights.data
         guard let wBuf = device.makeBuffer(bytes: wData,
@@ -148,8 +149,6 @@ final class Renderer {
 
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
     }
-
-    // MARK: - Metal Compute 调度
 
     private func dispatch(_ enc: MTLComputeCommandEncoder, _ pso: MTLComputePipelineState, _ tex: MTLTexture) {
         enc.setComputePipelineState(pso)
@@ -196,77 +195,78 @@ final class Renderer {
         let plen = MemoryLayout<GPUParams>.stride
         let H = set.shortSide
 
-        // 1. 线性化与日冕特征提取
+        // 1. Display P3 线性化与日冕提取
         enc.setTexture(input, index: 0)
         enc.setTexture(set.linRaw, index: 1)
         enc.setTexture(set.aux, index: 2)
         enc.setBytes(&p, length: plen, index: 0)
         dispatch(enc, prepA, set.linRaw)
 
-        // 2. 双尺度未削顶日冕模糊（0.45%H 近场 + 1.60%H 中场），严格对齐 PyTorch 训练特征
-        buildMips(enc, base: set.aux, mips: set.auxMips)
-
-        let nearSigma = max(0.0045 * H, 1.0)
-        let nearLv = levelFor(sigmaPx: nearSigma, maxLevel: set.levels)
-        if let ns = set.slot(set.auxNearSlot, level: nearLv, from: set.auxMips) {
-            set.auxNearSlot = ns
-            gaussian(enc, src: set.auxMips[nearLv - 1], slot: ns, sigmaPx: nearSigma)
+        // 2. 仅当需要神经网络补高光（实时取景流或无 Gain Map 老照片）时才算辅助日冕模糊，原生 Photonic HDR 零额外开销！
+        var nearTex: MTLTexture = dummy
+        var midTex: MTLTexture = dummy
+        var deepAuxTex: MTLTexture = dummy
+        if p.neuralBoost > 0.01 {
+            buildMips(enc, base: set.aux, mips: set.auxMips)
+            let nearSigma = max(0.0045 * H, 1.0)
+            let nearLv = levelFor(sigmaPx: nearSigma, maxLevel: set.levels)
+            if let ns = set.slot(set.auxNearSlot, level: nearLv, from: set.auxMips) {
+                set.auxNearSlot = ns
+                gaussian(enc, src: set.auxMips[nearLv - 1], slot: ns, sigmaPx: nearSigma)
+                nearTex = ns.out
+            }
+            let midSigma = max(0.0160 * H, 1.5)
+            let midLv = levelFor(sigmaPx: midSigma, maxLevel: set.levels)
+            if let ms = set.slot(set.auxMidSlot, level: midLv, from: set.auxMips) {
+                set.auxMidSlot = ms
+                gaussian(enc, src: set.auxMips[midLv - 1], slot: ms, sigmaPx: midSigma)
+                midTex = ms.out
+            }
+            deepAuxTex = set.auxMips[set.levels - 1]
         }
 
-        let midSigma = max(0.0160 * H, 1.5)
-        let midLv = levelFor(sigmaPx: midSigma, maxLevel: set.levels)
-        if let ms = set.slot(set.auxMidSlot, level: midLv, from: set.auxMips) {
-            set.auxMidSlot = ms
-            gaussian(enc, src: set.auxMips[midLv - 1], slot: ms, sigmaPx: midSigma)
-        }
-
-        guard let nearBlur = set.auxNearSlot?.out,
-              let midBlur = set.auxMidSlot?.out else { enc.endEncoding(); return }
-
-        // 3. 轻量神经网络高光辐射度恢复（HDR+ 模式下仅对超极值饱和核心做平滑收尾，未饱和区零损耗直通）
+        // 3. 线性辐射场整合（原生 HDR 直接无损透传，SDR 视频流执行神经高光恢复）
         enc.setTexture(set.linRaw, index: 0)
-        enc.setTexture(nearBlur, index: 1)
-        enc.setTexture(midBlur, index: 2)
-        enc.setTexture(set.auxMips[set.levels - 1], index: 3)
+        enc.setTexture(nearTex, index: 1)
+        enc.setTexture(midTex, index: 2)
+        enc.setTexture(deepAuxTex, index: 3)
         enc.setTexture(set.linHat, index: 4)
         enc.setBytes(&p, length: plen, index: 0)
         enc.setBuffer(neuralWeightsBuf, offset: 0, index: 1)
         dispatch(enc, neuralHL, set.linHat)
 
-        // 4. 真实高动态线性辐射场 Mip 金字塔与各滤镜物理光瓣卷积
+        // 4. 构建线性 HDR Mip 金字塔与各光学滤镜光瓣
         buildMips(enc, base: set.linHat, mips: set.mips)
 
-        var lobeParams = [LobeParam](repeating: LobeParam(), count: 7)
-        var lobeTex = [MTLTexture](repeating: dummy, count: 7)
-        var all: [(Int, Lobe)] = built.lobes.prefix(6).enumerated().map { ($0.offset, $0.element) }
-        if let h = built.halation { all.append((6, h)) }
-        for (i, lobe) in all {
+        var lobeParams = [LobeParam](repeating: LobeParam(), count: 6)
+        var lobeTex = [MTLTexture](repeating: dummy, count: 6)
+        for (i, lobe) in built.lobes.prefix(6).enumerated() {
             let lv = levelFor(sigmaPx: lobe.sigmaPx, maxLevel: set.levels)
             guard let s = set.slot(set.slots[i], level: lv, from: set.mips) else { continue }
             set.slots[i] = s
             gaussian(enc, src: set.mips[lv - 1], slot: s, sigmaPx: lobe.sigmaPx)
             lobeTex[i] = s.out
             lobeParams[i] = LobeParam(r: lobe.rgb.x, g: lobe.rgb.y, b: lobe.rgb.z,
-                                      desat: lobe.desat, grit: lobe.grit, mode: lobe.mode, active: 1, pad: 0)
+                                      desat: lobe.desat, grit: lobe.grit, active: 1, pad0: 0, pad1: 0)
         }
 
-        // 5. 能量守恒散射合成 + HDR+ 保边局部动态映射 + 胶片颗粒
+        // 5. 严格能量守恒与零偏色合成
         let envIdx = min(4, set.levels - 1)
         enc.setTexture(set.linHat, index: 0)
         enc.setTexture(set.mips[0], index: 1)
         enc.setTexture(set.mips[1], index: 2)
         enc.setTexture(set.mips[envIdx], index: 3)
         enc.setTexture(set.mips[set.levels - 1], index: 4)
-        enc.setTexture(grain, index: 5)
-        enc.setTextures(lobeTex, range: 6..<13)
-        enc.setTexture(set.output, index: 13)
+        enc.setTexture(causticTex, index: 5)
+        enc.setTextures(lobeTex, range: 6..<12)
+        enc.setTexture(set.output, index: 12)
         enc.setBytes(&p, length: plen, index: 0)
-        enc.setBytes(&lobeParams, length: MemoryLayout<LobeParam>.stride * 7, index: 1)
+        enc.setBytes(&lobeParams, length: MemoryLayout<LobeParam>.stride * 6, index: 1)
         dispatch(enc, composite, set.output)
         enc.endEncoding()
     }
 
-    // MARK: - 60fps XDR 实时预览（神经网络高光恢复 + 物理光学散射）
+    // MARK: - 60fps 广色域 P3 + XDR 实时取景
 
     func renderPreview(pixelBuffer: CVPixelBuffer, look: Look, lensFNumber: Float, bypass: Bool, edrHeadroom: Float, layer: CAMetalLayer) {
         guard let cache = textureCache else { return }
@@ -276,13 +276,13 @@ final class Renderer {
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex)
         guard let cvTexture = cvTex, let input = CVMetalTextureGetTexture(cvTexture) else { return }
         renderTextureToLayer(input: input, linearInput: false, clipLevel: 1.0,
-                             look: look, lensFNumber: lensFNumber, bypass: bypass,
-                             edrHeadroom: edrHeadroom, freezeGrain: false, layer: layer, holdRef: cvTexture)
+                             useNeuralHighlight: true, look: look, lensFNumber: lensFNumber,
+                             bypass: bypass, edrHeadroom: edrHeadroom, layer: layer, holdRef: cvTexture)
     }
 
     func renderTextureToLayer(input: MTLTexture, linearInput: Bool, clipLevel: Float,
-                              look: Look, lensFNumber: Float, bypass: Bool,
-                              edrHeadroom: Float, freezeGrain: Bool, layer: CAMetalLayer, holdRef: AnyObject? = nil) {
+                              useNeuralHighlight: Bool, look: Look, lensFNumber: Float,
+                              bypass: Bool, edrHeadroom: Float, layer: CAMetalLayer, holdRef: AnyObject? = nil) {
         let w = input.width, h = input.height
         inFlight.wait()
         if previewSet == nil || previewSet!.width != w || previewSet!.height != h {
@@ -293,8 +293,8 @@ final class Renderer {
               let drawable = layer.nextDrawable() else { inFlight.signal(); return }
 
         let built = look.build(shortSide: set.shortSide, clipLevel: clipLevel, linearInput: linearInput,
-                               lensFNumber: lensFNumber, isHDRPlus: linearInput && clipLevel > 1.5,
-                               edrHeadroom: edrHeadroom, bypass: bypass, freezeGrain: freezeGrain)
+                               lensFNumber: lensFNumber, useNeuralHighlight: useNeuralHighlight,
+                               edrHeadroom: edrHeadroom, linearOutput: false, bypass: bypass)
         encodeEffect(cmd, input: input, set: set, built: built)
 
         let pass = MTLRenderPassDescriptor()
@@ -323,7 +323,7 @@ final class Renderer {
         cmd.commit()
     }
 
-    // MARK: - 拍照与导入全分辨率 16-bit Float 高精度渲染
+    // MARK: - 纹理上传与 Extended Linear Display P3 16-bit HDR 输出
 
     func makeInputBGRA(bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> MTLTexture? {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
@@ -343,19 +343,21 @@ final class Renderer {
         return t
     }
 
-    /// 输出 16-bit Float sRGB CGImage（直接供 10-bit HEIF 编码器无断层压缩！）
-    func processPhoto(input: MTLTexture, look: Look, linearInput: Bool, clipLevel: Float, lensFNumber: Float, isHDRPlus: Bool) -> CGImage? {
+    /// 输出 16-bit Float Extended Linear Display P3 CIImage（无坐标翻转、保留全部 >1.0 原生 HDR 能量）
+    func processPhotoExtendedP3(input: MTLTexture, look: Look, linearInput: Bool,
+                                clipLevel: Float, lensFNumber: Float,
+                                useNeuralHighlight: Bool, edrHeadroom: Float) -> CIImage? {
         let width = input.width, height = input.height
         guard let set = TextureSet(device: device, width: width, height: height, sharedOutput: true),
               let cmd = queue.makeCommandBuffer() else { return nil }
         let built = look.build(shortSide: set.shortSide, clipLevel: clipLevel, linearInput: linearInput,
-                               lensFNumber: lensFNumber, isHDRPlus: isHDRPlus,
-                               edrHeadroom: 1.0, bypass: false, freezeGrain: true)
+                               lensFNumber: lensFNumber, useNeuralHighlight: useNeuralHighlight,
+                               edrHeadroom: edrHeadroom, linearOutput: true, bypass: false)
         encodeEffect(cmd, input: input, set: set, built: built)
         cmd.commit()
         cmd.waitUntilCompleted()
 
-        let rowBytes = width * 8 // 4 × Float16 = 8 bytes/pixel，彻底消灭 8-bit 光晕色阶断层！
+        let rowBytes = width * 8
         var data = Data(count: rowBytes * height)
         data.withUnsafeMutableBytes { buf in
             if let base = buf.baseAddress {
@@ -364,13 +366,16 @@ final class Renderer {
             }
         }
         guard let provider = CGDataProvider(data: data as CFData),
-              let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+              let cs = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) else { return nil }
         let bmpInfo = CGBitmapInfo.floatComponents.rawValue
                     | CGBitmapInfo.byteOrder16Little.rawValue
                     | CGImageAlphaInfo.noneSkipLast.rawValue
-        return CGImage(width: width, height: height,
-                       bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: rowBytes,
-                       space: cs, bitmapInfo: CGBitmapInfo(rawValue: bmpInfo),
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        guard let cg = CGImage(width: width, height: height,
+                               bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: rowBytes,
+                               space: cs, bitmapInfo: CGBitmapInfo(rawValue: bmpInfo),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+            return nil
+        }
+        return CIImage(cgImage: cg)
     }
 }

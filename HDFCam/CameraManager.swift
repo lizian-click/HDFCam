@@ -1,31 +1,30 @@
 import AVFoundation
 import CoreImage
+import CoreImage.CIFilterBuiltins
 import Photos
 import UIKit
 import Metal
 
 enum CaptureEngineMode: String, CaseIterable, Identifiable {
-    case hdrPlus = "HDR+ 多帧"
-    case proRAW  = "ProRAW"
-    case instant = "单帧极速"
+    case photonicHDR = "原生 HDR"
+    case multiHDR    = "多帧 HDR+"
+    case proRAW      = "ProRAW"
     var id: String { rawValue }
 }
 
 struct LensOption: Identifiable, Hashable {
-    let id: String                     // "0.5", "1", "2", "4" / "5"
+    let id: String
     let deviceType: AVCaptureDevice.DeviceType
     let zoomFactor: CGFloat
-    let nominalFNumber: Float          // iPhone 17 Pro Max: 0.5x=2.2, 1x/2x=1.78, 4x/5x=2.8
+    let nominalFNumber: Float
 }
 
-/// 收集单次 HDR+ 硬件包围曝光序列的所有帧回调
 private final class BracketCollector {
     let expectedCount: Int
     let look: Look
     let lensFNumber: Float
     let keepOriginal: Bool
     var frames: [(Data, Int, Int, Int, Float, Float, CGImagePropertyOrientation)] = []
-    var failed = false
 
     init(expectedCount: Int, look: Look, lensFNumber: Float, keepOriginal: Bool) {
         self.expectedCount = expectedCount
@@ -36,18 +35,21 @@ private final class BracketCollector {
 }
 
 final class CameraManager: NSObject, ObservableObject {
-    // 界面状态
-    @Published var look: Look = CameraManager.savedPreset.look { didSet { storeLook() } }
-    @Published var presetName: String = CameraManager.savedPreset.id {
-        didSet { UserDefaults.standard.set(presetName, forKey: "presetName") }
+    // 光学滤镜状态（默认 GR HDF）
+    @Published var selectedKind: OpticalFilterKind = CameraManager.savedKind {
+        didSet { UserDefaults.standard.set(selectedKind.rawValue, forKey: "opticalFilterKind") }
+    }
+    @Published var look: Look = Look.preset(for: CameraManager.savedKind) {
+        didSet { storeLook() }
     }
 
-    static var savedPreset: Preset {
-        let id = UserDefaults.standard.string(forKey: "presetName")
-        return Presets.all.first { $0.id == id } ?? Presets.all[1]
+    static var savedKind: OpticalFilterKind {
+        let raw = UserDefaults.standard.string(forKey: "opticalFilterKind") ?? ""
+        return OpticalFilterKind(rawValue: raw) ?? .ricohHDF
     }
 
-    @Published var engineMode: CaptureEngineMode = .hdrPlus { didSet { configureCaptureFormat() } }
+    // 默认使用 Apple iPhone 17 Pro Max 原生 Photonic Engine + Display P3 + Adaptive HDR Gain Map 链路！
+    @Published var engineMode: CaptureEngineMode = .photonicHDR { didSet { configureCaptureFormat() } }
     @Published var highRes24MP: Bool = true { didSet { configureCaptureFormat() } }
     @Published var xdrPreview: Bool = true
     @Published var ev: Float = 0 { didSet { applyEV() } }
@@ -56,16 +58,19 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var activeLensFNumber: Float = 1.78
     @Published var saveOriginal = false
     @Published var rawSupported = false
-    @Published var bracketMaxCount: Int = 0
+    @Published var isBypassing = false
     @Published var toast: String?
     @Published var busy = false
     @Published var authorized = true
 
-    // 相册导入修图模式（支持导入 RAW DNG 或 8-bit 照片实时调参 + 长按对比 + 保存）
+    // 相册导入模式（完整保留原图 Apple HDR Gain Map 或 RAW 线性动态范围）
     @Published var isEditingImport = false
     private var importedTexture: MTLTexture?
     private var importedIsLinear = false
+    private var importedHasNativeHDR = false
     private var importedClipLevel: Float = 1.0
+    private var importedGainMap: CIImage?
+    private var importedProperties: [String: Any] = [:]
 
     let renderer = Renderer()
     weak var metalLayer: CAMetalLayer?
@@ -81,14 +86,17 @@ final class CameraManager: NSObject, ObservableObject {
     private var photoDims = CMVideoDimensions(width: 0, height: 0)
 
     private let stateLock = NSLock()
-    private var lookShared: Look = CameraManager.savedPreset.look
+    private var lookShared: Look = Look.preset(for: CameraManager.savedKind)
     private var bypassShared: Bool = false
     private var activeBrackets: [Int64: BracketCollector] = [:]
 
-    private let ciContext = CIContext(options: [.cacheIntermediates: false])
-    private lazy var linearContext: CIContext = {
-        let cs = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-        return CIContext(options: [.workingColorSpace: cs, .workingFormat: CIFormat.RGBAh])
+    // 全程使用 Extended Linear Display P3 工作色域，100% 对齐 iPhone 17 Pro Max 原生色彩空间
+    private lazy var p3LinearContext: CIContext = {
+        let cs = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
+        if let dev = renderer?.device {
+            return CIContext(mtlDevice: dev, options: [.workingColorSpace: cs, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false])
+        }
+        return CIContext(options: [.workingColorSpace: cs, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false])
     }()
 
     private func storeLook() {
@@ -106,15 +114,69 @@ final class CameraManager: NSObject, ObservableObject {
 
     func setBypass(_ hold: Bool) {
         stateLock.lock(); bypassShared = hold; stateLock.unlock()
+        DispatchQueue.main.async { self.isBypassing = hold }
         if isEditingImport { redrawImportedPreview() }
     }
 
-    func apply(_ preset: Preset) {
-        presetName = preset.id
-        look = preset.look
+    func selectFilter(_ kind: OpticalFilterKind) {
+        selectedKind = kind
+        var next = Look.preset(for: kind)
+        next.exposure = look.exposure
+        next.virtualAperture = kind.isRicoh ? next.virtualAperture : look.virtualAperture
+        look = next
     }
 
-    // MARK: - 启动与 iPhone 17 Pro Max 独立物理镜头发现（解锁硬件包围曝光 AVCapturePhotoBracketSettings！）
+    /// 当前激活滤镜的主滑杆绑定（供取景器下方悬浮液态玻璃条直接丝滑调节）
+    var primaryIntensity: Float {
+        get {
+            switch selectedKind {
+            case .native:      return 0
+            case .ricohHDF:    return look.hdf
+            case .ricohNight:  return look.hdf
+            case .blackSatin:  return look.blackSatin
+            case .pearlescent: return look.pearl
+            case .glimmer:     return look.glimmer
+            case .blackMist:   return look.bpm
+            case .tiffenSatin: return look.satin
+            }
+        }
+        set {
+            switch selectedKind {
+            case .native:      break
+            case .ricohHDF:    look.hdf = newValue
+            case .ricohNight:  look.hdf = newValue
+            case .blackSatin:  look.blackSatin = newValue
+            case .pearlescent: look.pearl = newValue
+            case .glimmer:     look.glimmer = newValue
+            case .blackMist:   look.bpm = newValue
+            case .tiffenSatin: look.satin = newValue
+            }
+        }
+    }
+
+    var primaryRange: ClosedRange<Float> {
+        selectedKind.isRicoh ? (0...1.35) : (0...4.0)
+    }
+
+    var primaryDisplayValue: String {
+        switch selectedKind {
+        case .native:
+            return "OFF"
+        case .ricohHDF, .ricohNight:
+            let v = look.hdf
+            if v < 0.02 { return "关" }
+            let effF = look.virtualAperture > 0.5 ? look.virtualAperture : activeLensFNumber
+            return String(format: "%.2f · f/%.1f", v, effF)
+        default:
+            let g = primaryIntensity
+            if g < 0.05 { return "关" }
+            let names = ["1/8", "1/4", "1/2", "1"]
+            let idx = min(max(Int(g.rounded()) - 1, 0), 3)
+            return "\(names[idx]) (\(String(format: "%.1f", g)))"
+        }
+    }
+
+    // MARK: - 启动与 iPhone 17 Pro Max 广色域 P3 独立物理镜头配置
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -142,7 +204,6 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
         if let tele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) {
-            // 根据虚拟三摄切换倍率自动识别 iPhone 17 Pro Max 长焦倍率（4× 或 5×）
             var teleLabel = "4"
             if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
                 let sw = triple.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
@@ -163,6 +224,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         session.beginConfiguration()
         session.sessionPreset = .photo
+        // 关键：启用 Apple 原生 P3_D65 广色域色彩链路（严禁像旧版那样强制锁死 .sRGB！）
         session.automaticallyConfiguresCaptureDeviceForWideColor = true
 
         guard let opt = defaultOpt,
@@ -201,7 +263,6 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func updateDeviceFormatAndOutputs(dev: AVCaptureDevice, zoom: CGFloat) {
-        // iPhone 17 Pro Max 12GB RAM 轻松驱动 24MP (5712×4284) 多帧 HDR+；用户亦可切回 12MP 极速档
         let maxPixels = highRes24MP ? 25_500_000 : 12_800_000
         let dims = dev.activeFormat.supportedMaxPhotoDimensions
         let best = dims.filter { Int($0.width) * Int($0.height) <= maxPixels }
@@ -210,7 +271,14 @@ final class CameraManager: NSObject, ObservableObject {
             photoOutput.maxPhotoDimensions = best
             photoDims = best
         }
+        // 开启最高画质等级，完整激活 iPhone 17 Pro Max 的 Photonic Engine + Deep Fusion + Smart HDR 5！
         photoOutput.maxPhotoQualityPrioritization = .quality
+        if photoOutput.isResponsiveCaptureSupported {
+            photoOutput.isResponsiveCaptureEnabled = true
+        }
+        if photoOutput.isFastCapturePrioritizationSupported {
+            photoOutput.isFastCapturePrioritizationEnabled = true
+        }
 
         let rawOK = photoOutput.isAppleProRAWSupported
         let wantProRAW = (engineMode == .proRAW) && rawOK
@@ -218,7 +286,6 @@ final class CameraManager: NSObject, ObservableObject {
             photoOutput.isAppleProRAWEnabled = wantProRAW
         }
 
-        let maxBr = photoOutput.maxBracketedCapturePhotoCount
         do {
             try dev.lockForConfiguration()
             dev.videoZoomFactor = min(max(zoom, dev.minAvailableVideoZoomFactor), dev.maxAvailableVideoZoomFactor)
@@ -231,7 +298,6 @@ final class CameraManager: NSObject, ObservableObject {
         let fnum = dev.lensAperture
         DispatchQueue.main.async {
             self.rawSupported = rawOK
-            self.bracketMaxCount = maxBr
             self.activeLensFNumber = fnum
         }
     }
@@ -245,14 +311,11 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 物理镜头切换（0.5× / 1× / 2× / 4×-5×）
-
     func selectLens(_ opt: LensOption) {
         if isEditingImport { exitImportMode() }
         DispatchQueue.main.async { self.zoomLabel = opt.id }
         sessionQueue.async {
             if let curDev = self.device, curDev.deviceType == opt.deviceType {
-                // 同一颗 48MP 主摄内切换 1× ↔ 2× 传感器光学裁切：零卡顿瞬切
                 do {
                     try curDev.lockForConfiguration()
                     curDev.videoZoomFactor = min(max(opt.zoomFactor, curDev.minAvailableVideoZoomFactor), curDev.maxAvailableVideoZoomFactor)
@@ -277,8 +340,6 @@ final class CameraManager: NSObject, ObservableObject {
             self.session.commitConfiguration()
         }
     }
-
-    // MARK: - 曝光补偿与点按对焦
 
     private func applyEV() {
         let v = ev
@@ -306,7 +367,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 拍照（HDR+ 硬件包围多帧合成 / ProRAW 线性 / 极速单帧）
+    // MARK: - 拍照调度（默认走 Apple 原生 Photonic Engine HEVC + 硬件 HDR Gain Map！）
 
     func capture() {
         if isEditingImport {
@@ -322,8 +383,8 @@ final class CameraManager: NSObject, ObservableObject {
         let baseEV = ev
 
         sessionQueue.async {
-            // 1. HDR+ 多帧曝光包围模式（0 EV 基准 + -1.8 EV 中高光 + -3.8 EV 极值灯芯锚点 + +0.8 EV 暗部提信噪比）
-            if mode == .hdrPlus, self.photoOutput.maxBracketedCapturePhotoCount >= 3 {
+            // 模式 B：硬件 4 帧曝光包围极值夜景模式
+            if mode == .multiHDR, self.photoOutput.maxBracketedCapturePhotoCount >= 3 {
                 let maxCnt = min(4, self.photoOutput.maxBracketedCapturePhotoCount)
                 let offsets: [Float] = maxCnt >= 4 ? [0.0, -1.8, -3.8, 0.8] : [0.0, -1.8, -3.6]
                 let minBias = self.device?.minExposureTargetBias ?? -4.0
@@ -332,11 +393,9 @@ final class CameraManager: NSObject, ObservableObject {
                     let targetBias = min(max(baseEV + delta, minBias), maxBias)
                     return AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: targetBias)
                 }
-
                 let fmt: [String: Any]? = self.photoOutput.availablePhotoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA)
                     ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                     : nil
-
                 let settings = AVCapturePhotoBracketSettings(rawPixelFormatType: 0, processedFormat: fmt, bracketedSettings: bracketedSettings)
                 if self.photoOutput.isLensStabilizationDuringBracketedCaptureSupported {
                     settings.isLensStabilizationEnabled = true
@@ -353,13 +412,20 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            // 2. Apple ProRAW 模式
-            let settings: AVCapturePhotoSettings
+            // 模式 C：Apple ProRAW 16-bit 线性原片模式
             if mode == .proRAW, self.photoOutput.isAppleProRAWEnabled,
                let rawFmt = self.photoOutput.availableRawPhotoPixelFormatTypes.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }) {
-                settings = AVCapturePhotoSettings(rawPixelFormatType: rawFmt)
-            } else if self.photoOutput.availablePhotoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA) {
-                settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+                let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFmt)
+                if self.photoDims.width > 0 { settings.maxPhotoDimensions = self.photoDims }
+                settings.photoQualityPrioritization = .quality
+                self.photoOutput.capturePhoto(with: settings, delegate: self)
+                return
+            }
+
+            // 模式 A（旗舰默认）：100% 原生 iPhone 17 Pro Max Photonic Engine HEIC 采集（保留 Smart HDR 5 + Deep Fusion 24MP + 原生肤色 + ISO/Apple HDR Gain Map！）
+            let settings: AVCapturePhotoSettings
+            if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
             } else {
                 settings = AVCapturePhotoSettings()
             }
@@ -369,44 +435,160 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 相册老照片 / RAW 导入处理
+    // MARK: - 解码 Apple 原生 HDR Gain Map 为 Extended Linear Display P3 16-bit 纹理
+
+    /// 完整读取 iPhone 原生 HEIC / ProRAW 的线性 Display P3 辐射场（1.0 = Apple 语义测光 SDR 白位，1.0~8.0+ = 硬件 Gain Map 真高光）
+    private func decodeAppleNativeHDRData(_ data: Data, isRawDNG: Bool, renderer r: Renderer) -> (MTLTexture, Float, Bool, CIImage?, [String: Any])? {
+        if isRawDNG, let raw = CIRAWFilter(imageData: data, identifierHint: nil) {
+            raw.boostAmount = 1.0 // 保持 Apple 原生 ProRAW 基准影调响应，不人为压灰
+            raw.extendedDynamicRangeAmount = 2.0
+            if let ci = raw.outputImage, let (tex, peak) = renderLinearP3Texture(from: ci, normalizeExposure: false, renderer: r) {
+                return (tex, max(peak, 2.0), true, nil, ci.properties)
+            }
+        }
+
+        // 尝试用 iOS 17+ expandToHDR 直接展开 iPhone 17 Pro Max 原生 HDR Gain Map！
+        let baseCI = CIImage(data: data, options: [.applyOrientationProperty: true])
+        let props = Self.sanitizedProperties(baseCI?.properties ?? [:])
+        let auxGain = CIImage(data: data, options: [.applyOrientationProperty: true, .auxiliaryHDRGainMap: true])
+
+        if let hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
+           let (tex, peak) = renderLinearP3Texture(from: hdrCI, normalizeExposure: false, renderer: r) {
+            let hasRealHDR = (auxGain != nil) || (peak > 1.08)
+            return (tex, max(peak, 1.0), hasRealHDR, auxGain, props)
+        }
+
+        if let sdrCI = baseCI,
+           let (tex, peak) = renderLinearP3Texture(from: sdrCI, normalizeExposure: false, renderer: r) {
+            return (tex, max(peak, 1.0), false, nil, props)
+        }
+        return nil
+    }
+
+    private func renderLinearP3Texture(from img: CIImage, normalizeExposure: Bool, renderer r: Renderer) -> (MTLTexture, Float)? {
+        // 确保坐标原点对齐 (0, 0)
+        let shifted = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
+        let ext = CGRect(x: 0, y: 0, width: floor(shifted.extent.width), height: floor(shifted.extent.height))
+        let w = Int(ext.width), h = Int(ext.height)
+        guard w > 0, h > 0, let cs = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) else { return nil }
+
+        let rowBytes = w * 8
+        var buf = [Float16](repeating: 0, count: w * h * 4)
+        buf.withUnsafeMutableBytes { p in
+            if let base = p.baseAddress {
+                p3LinearContext.render(shifted, toBitmap: base, rowBytes: rowBytes, bounds: ext, format: .RGBAh, colorSpace: cs)
+            }
+        }
+
+        var maxV: Float = 1.0
+        let step = 11
+        var i = 0
+        while i < w * h {
+            let R = Float(buf[i * 4]), G = Float(buf[i * 4 + 1]), B = Float(buf[i * 4 + 2])
+            maxV = max(maxV, max(R, max(G, B)))
+            i += step
+        }
+
+        guard let tex = (buf.withUnsafeBytes { p -> MTLTexture? in
+            guard let base = p.baseAddress else { return nil }
+            return r.makeInputHalf(bytes: base, width: w, height: h, bytesPerRow: rowBytes)
+        }) else { return nil }
+
+        return (tex, maxV)
+    }
+
+    /// 去除已旋转图像中残留的方向标签，完整保留 {MakerApple} (HDRHeadroom)、{Exif} 镜头与曝光元数据！
+    private static func sanitizedProperties(_ props: [String: Any]) -> [String: Any] {
+        var out = props
+        out[kCGImagePropertyOrientation as String] = 1
+        if var tiff = out[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+            tiff[kCGImagePropertyTIFFOrientation as String] = 1
+            out[kCGImagePropertyTIFFDictionary as String] = tiff
+        }
+        return out
+    }
+
+    /// 对 Apple 原生 HDR Gain Map 同步施加光学滤镜散射模糊，确保系统相册点亮 XDR 时高光核心与柔光晕圈空间完全吻合！
+    private static func diffuseGainMap(_ gainMap: CIImage, look: Look, lensFNumber: Float) -> CIImage {
+        let shortSide = Float(min(gainMap.extent.width, gainMap.extent.height))
+        let built = look.build(shortSide: shortSide, clipLevel: 1.0, linearInput: true,
+                               lensFNumber: lensFNumber, useNeuralHighlight: false,
+                               edrHeadroom: 1.0, linearOutput: true, bypass: false)
+        let fTot = CGFloat(built.params.fTotal)
+        guard fTot > 0.005, !built.lobes.isEmpty else { return gainMap }
+
+        let origProps = gainMap.properties
+        let ext = gainMap.extent
+        let clamped = gainMap.clampedToExtent()
+
+        var acc = gainMap.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 1 - fTot, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: 1 - fTot, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 1 - fTot, w: 0),
+        ])
+
+        for lobe in built.lobes.prefix(3) {
+            let w = CGFloat(0.22897 * lobe.rgb.x + 0.69174 * lobe.rgb.y + 0.07929 * lobe.rgb.z)
+            guard w > 0.002 else { continue }
+            let blurred = clamped.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: CGFloat(lobe.sigmaPx)])
+                .cropped(to: ext)
+                .applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: w, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: w, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: w, w: 0),
+                ])
+            acc = blurred.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: acc])
+        }
+        return acc.cropped(to: ext).settingProperties(origProps)
+    }
+
+    /// 导出 Display P3 原生 Adaptive HDR HEIC（内嵌光学散射后的 HDR Gain Map + 原始 Apple 元数据，系统相册完美点亮 XDR！）
+    private func encodeAppleNativeHDRHEIC(hdrCI: CIImage, gainMap: CIImage?, properties: [String: Any],
+                                          look: Look, lensFNumber: Float, orientation: CGImagePropertyOrientation = .up) -> Data? {
+        let oriented = orientation == .up ? hdrCI : hdrCI.oriented(orientation)
+        let withProps = properties.isEmpty ? oriented : oriented.settingProperties(properties)
+        let p3Space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        let qualityKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+
+        // 路径 A：持有 Apple 原生 Gain Map 与 {MakerApple} 元数据 → 输出原汁原味 Display P3 + 同步散射 HDR Gain Map！
+        if let gm = gainMap {
+            let diffusedGM = Self.diffuseGainMap(gm, look: look, lensFNumber: lensFNumber)
+            let opts: [CIImageRepresentationOption: Any] = [
+                qualityKey: 0.95,
+                .hdrGainMapImage: diffusedGM
+            ]
+            if let d10 = try? p3LinearContext.heif10Representation(of: withProps, colorSpace: p3Space, options: opts) {
+                return d10
+            }
+            if let d8 = p3LinearContext.heifRepresentation(of: withProps, format: .RGBA8, colorSpace: p3Space, options: opts) {
+                return d8
+            }
+        }
+
+        // 路径 B：多帧包围 HDR+ / ProRAW → 优先 10-bit HLG / Display P3 HEIF10 承载广色域与 10-bit 无断层柔光渐变
+        let basicOpts: [CIImageRepresentationOption: Any] = [qualityKey: 0.95]
+        if let d10 = try? p3LinearContext.heif10Representation(of: withProps, colorSpace: p3Space, options: basicOpts) {
+            return d10
+        }
+        return p3LinearContext.heifRepresentation(of: withProps, format: .RGBA8, colorSpace: p3Space, options: basicOpts)
+    }
+
+    // MARK: - 相册照片 / ProRAW 导入
 
     func loadImportedPhotoData(_ data: Data, isRawDNG: Bool) {
         guard let r = renderer else { return }
         busy = true
         photoQueue.async {
-            if isRawDNG, let raw = CIRAWFilter(imageData: data, identifierHint: nil) {
-                raw.boostAmount = 0
-                raw.extendedDynamicRangeAmount = 2
-                if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
-                if let img = raw.outputImage, let (tex, clip) = self.makeLinearTextureFromCI(img, renderer: r) {
-                    self.importedTexture = tex
-                    self.importedIsLinear = true
-                    self.importedClipLevel = clip
-                    DispatchQueue.main.async {
-                        self.isEditingImport = true
-                        self.busy = false
-                        self.redrawImportedPreview()
-                    }
-                    return
-                }
-            }
-
-            // 普通 JPEG / HEIC / PNG（自动应用 EXIF 方向校正后交给神经网络恢复削顶高光）
-            guard let ui = UIImage(data: data),
-                  let cg = Self.normalizedCGImage(from: ui),
-                  let (bgra, w, h, bpr) = Self.bgraData(from: cg) else {
-                self.finish("图片解码失败")
+            guard let (tex, peak, hasHDR, gm, props) = self.decodeAppleNativeHDRData(data, isRawDNG: isRawDNG, renderer: r) else {
+                self.finish("图像解码失败")
                 return
             }
-            let tex: MTLTexture? = bgra.withUnsafeBytes { buf in
-                guard let base = buf.baseAddress else { return nil }
-                return r.makeInputBGRA(bytes: base, width: w, height: h, bytesPerRow: bpr)
-            }
-            guard let validTex = tex else { self.finish("纹理创建失败"); return }
-            self.importedTexture = validTex
-            self.importedIsLinear = false
-            self.importedClipLevel = 1.0
+            self.importedTexture = tex
+            self.importedIsLinear = true
+            self.importedHasNativeHDR = hasHDR
+            self.importedClipLevel = peak
+            self.importedGainMap = gm
+            self.importedProperties = props
             DispatchQueue.main.async {
                 self.isEditingImport = true
                 self.busy = false
@@ -418,20 +600,23 @@ final class CameraManager: NSObject, ObservableObject {
     func redrawImportedPreview() {
         guard isEditingImport, let tex = importedTexture, let layer = metalLayer, let r = renderer else { return }
         let (lk, bp) = currentState()
-        let edr: Float = xdrPreview ? 1.8 : 1.0
+        let screenHeadroom = Float(UIScreen.main.currentEDRHeadroom)
+        let edr: Float = xdrPreview ? min(max(screenHeadroom, 2.2), 6.0) : 1.0
         let fnum = activeLensFNumber
-        let isLin = importedIsLinear
         let clip = importedClipLevel
+        let needNeural = !importedHasNativeHDR
         videoQueue.async {
-            r.renderTextureToLayer(input: tex, linearInput: isLin, clipLevel: clip,
-                                   look: lk, lensFNumber: fnum, bypass: bp,
-                                   edrHeadroom: edr, freezeGrain: true, layer: layer)
+            r.renderTextureToLayer(input: tex, linearInput: true, clipLevel: clip,
+                                   useNeuralHighlight: needNeural, look: lk, lensFNumber: fnum,
+                                   bypass: bp, edrHeadroom: edr, layer: layer)
         }
     }
 
     func exitImportMode() {
         isEditingImport = false
         importedTexture = nil
+        importedGainMap = nil
+        importedProperties = [:]
     }
 
     private func saveImportedEdit() {
@@ -439,11 +624,15 @@ final class CameraManager: NSObject, ObservableObject {
         busy = true
         let (lk, _) = currentState()
         let fnum = activeLensFNumber
-        let isLin = importedIsLinear
         let clip = importedClipLevel
+        let needNeural = !importedHasNativeHDR
+        let gm = importedGainMap
+        let props = importedProperties
         photoQueue.async {
-            if let out = r.processPhoto(input: tex, look: lk, linearInput: isLin, clipLevel: clip, lensFNumber: fnum, isHDRPlus: isLin && clip > 1.5),
-               let d = self.heif10Bit(out, orientation: .up) {
+            if let hdrCI = r.processPhotoExtendedP3(input: tex, look: lk, linearInput: true,
+                                                    clipLevel: clip, lensFNumber: fnum,
+                                                    useNeuralHighlight: needNeural, edrHeadroom: max(clip, 6.0)),
+               let d = self.encodeAppleNativeHDRHEIC(hdrCI: hdrCI, gainMap: gm, properties: props, look: lk, lensFNumber: fnum) {
                 self.save([d])
             } else {
                 self.finish("导出失败")
@@ -451,45 +640,29 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 10-bit HEIC 编码与相册写入
-
     private func finish(_ message: String) {
         DispatchQueue.main.async {
             self.busy = false
             self.toast = message
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { self.toast = nil }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { self.toast = nil }
         }
-    }
-
-    /// 优先输出 10-bit HEIC（平滑承载柔光渐变过渡，杜绝夜景高光晕圈 8-bit 断层），设备不支持时无缝回退 8-bit HEIC
-    private func heif10Bit(_ image: CGImage, orientation: CGImagePropertyOrientation) -> Data? {
-        let ci = CIImage(cgImage: image).oriented(orientation)
-        let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        let opts: [CIImageRepresentationOption: Any] = [
-            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.94
-        ]
-        if let d10 = try? ciContext.heif10Representation(of: ci, colorSpace: cs, options: opts) {
-            return d10
-        }
-        return ciContext.heifRepresentation(of: ci, format: .RGBA8, colorSpace: cs, options: opts)
     }
 
     private func save(_ datas: [Data]) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
-                self.finish("无相册保存权限"); return
+                self.finish("请在设置中开启相册权限"); return
             }
             PHPhotoLibrary.shared().performChanges({
                 for d in datas {
                     PHAssetCreationRequest.forAsset().addResource(with: .photo, data: d, options: nil)
                 }
             }) { ok, _ in
-                self.finish(ok ? "已保存 10-bit 成片" : "保存失败")
+                self.finish(ok ? "已保存 P3 HDR" : "保存失败")
             }
         }
     }
 
-    /// 从照片 EXIF 提取真实物理曝光量 E = ExposureTime × ISO
     private static func extractPhysicalExposure(metadata: [String: Any], fallbackBias: Float) -> Float {
         if let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
            let expTime = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.floatValue,
@@ -506,7 +679,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 }
 
-// MARK: - 60fps 实时取景回调
+// MARK: - 60fps 广色域 P3 + XDR 实时取景回调
 
 extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -515,54 +688,45 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
               let layer = metalLayer,
               let r = renderer else { return }
         let (lk, bp) = currentState()
-        let edr: Float = xdrPreview ? 1.8 : 1.0
+        let edr: Float = xdrPreview ? 2.4 : 1.0
         r.renderPreview(pixelBuffer: pb, look: lk, lensFNumber: activeLensFNumber, bypass: bp, edrHeadroom: edr, layer: layer)
     }
 }
 
-// MARK: - 拍照完成与多帧 HDR+ 融合回调
+// MARK: - 照片采集完成回调
 
 extension CameraManager: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let uid = photo.resolvedSettings.uniqueID
 
-        // 检查是否属于 HDR+ 多帧包围曝光序列
+        // 检查是否属于包围曝光多帧 HDR+ 模式
         stateLock.lock()
         let collector = activeBrackets[uid]
         stateLock.unlock()
 
         if let collector {
-            if error != nil {
-                collector.failed = true
-            } else {
+            if error == nil {
                 let rawOrient = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 6
                 let orientation = CGImagePropertyOrientation(rawValue: rawOrient) ?? .right
                 let seqIdx = max(0, photo.sequenceCount - 1)
                 let defaultOffsets: [Float] = [0.0, -1.8, -3.8, 0.8]
                 let nominalBias = seqIdx < defaultOffsets.count ? defaultOffsets[seqIdx] : 0.0
                 let physExp = Self.extractPhysicalExposure(metadata: photo.metadata, fallbackBias: nominalBias)
-
                 if let bg = Self.extractBGRA(from: photo) {
                     collector.frames.append((bg.0, bg.1, bg.2, bg.3, physExp, nominalBias, orientation))
-                } else {
-                    collector.failed = true
                 }
             }
-
-            // 当包围曝光最后一帧到达时，立即启动 Metal HDR+ 多帧对齐与线性辐射度融合！
             if photo.sequenceCount == collector.expectedCount {
                 stateLock.lock()
                 activeBrackets.removeValue(forKey: uid)
                 stateLock.unlock()
-
                 guard let r = renderer, !collector.frames.isEmpty else {
-                    finish("HDR+ 采集失败"); return
+                    finish("多帧采集失败"); return
                 }
                 let captured = collector.frames
                 let lk = collector.look
                 let fnum = collector.lensFNumber
                 let keepOrig = collector.keepOriginal
-
                 photoQueue.async {
                     self.processHDRPlusBurst(frames: captured, look: lk, lensFNumber: fnum, keepOriginal: keepOrig, renderer: r)
                 }
@@ -570,39 +734,37 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             return
         }
 
-        // ---- 单帧模式（ProRAW 或 单帧极速神经高光模式） ----
+        // ---- 旗舰默认：Apple iPhone 17 Pro Max 原生 Photonic Engine HEIC / ProRAW 链路 ----
         if error != nil { finish("拍摄失败"); return }
-        guard let r = renderer else { finish("拍摄失败"); return }
+        guard let r = renderer, let fileData = photo.fileDataRepresentation() else {
+            finish("读取原片失败"); return
+        }
         let (look, _) = currentState()
         let keepOriginal = saveOriginal
         let fnum = activeLensFNumber
+        let isRaw = photo.isRawPhoto
 
-        if photo.isRawPhoto {
-            guard let dng = photo.fileDataRepresentation() else { finish("RAW 读取失败"); return }
-            photoQueue.async { self.processRAW(dng: dng, look: look, lensFNumber: fnum, keepOriginal: keepOriginal, renderer: r) }
+        // 若选的是「原生」无滤镜且无需额外调曝光，直接落盘 100% Apple 原生 HEIC/DNG 二进制字节流，零重编码损耗！
+        if selectedKind == .native && abs(look.exposure) < 0.005 && !isRaw {
+            save([fileData])
             return
         }
 
-        let rawOrient = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 6
-        let orientation = CGImagePropertyOrientation(rawValue: rawOrient) ?? .right
-        guard let (data, w, h, bpr) = Self.extractBGRA(from: photo) else { finish("解码失败"); return }
-
         photoQueue.async {
-            var outputs: [Data] = []
-            let tex: MTLTexture? = data.withUnsafeBytes { buf in
-                guard let base = buf.baseAddress else { return nil }
-                return r.makeInputBGRA(bytes: base, width: w, height: h, bytesPerRow: bpr)
+            guard let (tex, peak, hasHDR, gm, props) = self.decodeAppleNativeHDRData(fileData, isRawDNG: isRaw, renderer: r),
+                  let hdrCI = r.processPhotoExtendedP3(input: tex, look: look, linearInput: true,
+                                                       clipLevel: peak, lensFNumber: fnum,
+                                                       useNeuralHighlight: !hasHDR, edrHeadroom: max(peak, 6.0)),
+                  let encoded = self.encodeAppleNativeHDRHEIC(hdrCI: hdrCI, gainMap: gm, properties: props,
+                                                              look: look, lensFNumber: fnum) else {
+                self.finish("光学渲染失败")
+                return
             }
-            if let tex,
-               let img = r.processPhoto(input: tex, look: look, linearInput: false, clipLevel: 1.0, lensFNumber: fnum, isHDRPlus: false),
-               let d = self.heif10Bit(img, orientation: orientation) {
-                outputs.append(d)
+            var outputs: [Data] = [encoded]
+            if keepOriginal {
+                outputs.append(fileData) // 原图直接无损保存 Apple 原生 Photonic HEIC 或 DNG！
             }
-            if keepOriginal, let orig = Self.cgImage(fromBGRA: data, w, h, bpr),
-               let d = self.heif10Bit(orig, orientation: orientation) {
-                outputs.append(d)
-            }
-            if outputs.isEmpty { self.finish("处理失败") } else { self.save(outputs) }
+            self.save(outputs)
         }
     }
 
@@ -613,9 +775,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
 
         for (idx, item) in frames.enumerated() {
             let (data, w, h, bpr, expVal, bias, orient) = item
-            if idx == 0 || abs(bias) < 0.05 {
-                refData = (data, w, h, bpr, orient)
-            }
+            if idx == 0 || abs(bias) < 0.05 { refData = (data, w, h, bpr, orient) }
             let tex: MTLTexture? = data.withUnsafeBytes { buf in
                 guard let base = buf.baseAddress else { return nil }
                 return r.makeInputBGRA(bytes: base, width: w, height: h, bytesPerRow: bpr)
@@ -626,84 +786,24 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         }
 
         let orient = refData?.4 ?? frames[0].6
-        guard let (mergedHDRTex, maxHeadroom) = r.hdrMerger.mergeBurst(queue: r.queue, frames: bracketInputs) else {
-            finish("HDR+ 融合失败"); return
+        guard let (mergedHDRTex, maxHeadroom) = r.hdrMerger.mergeBurst(queue: r.queue, frames: bracketInputs),
+              let hdrCI = r.processPhotoExtendedP3(input: mergedHDRTex, look: look, linearInput: true,
+                                                   clipLevel: maxHeadroom, lensFNumber: lensFNumber,
+                                                   useNeuralHighlight: false, edrHeadroom: max(maxHeadroom, 8.0)),
+              let encoded = encodeAppleNativeHDRHEIC(hdrCI: hdrCI, gainMap: nil, properties: [:],
+                                                     look: look, lensFNumber: lensFNumber, orientation: orient) else {
+            finish("HDR+ 合成失败"); return
         }
 
-        var outputs: [Data] = []
-        if let outImg = r.processPhoto(input: mergedHDRTex, look: look, linearInput: true,
-                                       clipLevel: maxHeadroom, lensFNumber: lensFNumber, isHDRPlus: true),
-           let d = heif10Bit(outImg, orientation: orient) {
-            outputs.append(d)
-        }
+        var outputs: [Data] = [encoded]
         if keepOriginal, let ref = refData,
-           let orig = Self.cgImage(fromBGRA: ref.0, ref.1, ref.2, ref.3),
-           let d = heif10Bit(orig, orientation: ref.4) {
-            outputs.append(d)
+           let origCG = Self.cgImage(fromBGRA: ref.0, ref.1, ref.2, ref.3),
+           let origD = encodeAppleNativeHDRHEIC(hdrCI: CIImage(cgImage: origCG), gainMap: nil, properties: [:],
+                                                look: Look(), lensFNumber: lensFNumber, orientation: ref.4) {
+            outputs.append(origD)
         }
-        if outputs.isEmpty { finish("HDR+ 渲染失败") } else { save(outputs) }
+        save(outputs)
     }
-
-    private func makeLinearTextureFromCI(_ img: CIImage, renderer r: Renderer) -> (MTLTexture, Float)? {
-        let ext = img.extent.integral
-        let w = Int(ext.width), h = Int(ext.height)
-        guard w > 0, h > 0, let cs = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else { return nil }
-        let rowBytes = w * 8
-        var buf = [Float16](repeating: 0, count: w * h * 4)
-        buf.withUnsafeMutableBytes { p in
-            if let base = p.baseAddress {
-                linearContext.render(img, toBitmap: base, rowBytes: rowBytes, bounds: ext, format: .RGBAh, colorSpace: cs)
-            }
-        }
-
-        var logSum: Double = 0
-        var cnt = 0
-        var maxV: Float = 0
-        let step = 7
-        var i = 0
-        while i < w * h {
-            let R = Float(buf[i * 4]), G = Float(buf[i * 4 + 1]), B = Float(buf[i * 4 + 2])
-            let y = 0.2126 * R + 0.7152 * G + 0.0722 * B
-            logSum += Double(log(max(y, 1e-4)))
-            maxV = max(maxV, max(R, max(G, B)))
-            cnt += 1
-            i += step
-        }
-        let logAvg = Float(exp(logSum / Double(max(cnt, 1))))
-        let gain = min(max(0.16 / max(logAvg, 1e-4), 0.25), 16.0)
-        // 归一化使得中灰定在 ~0.16，保留 >1.0 的全部真实线性高光辐射度（不除以 clip！）
-        for pIdx in 0..<(w * h) {
-            buf[pIdx * 4 + 0] = Float16(min(Float(buf[pIdx * 4 + 0]) * gain, 60000))
-            buf[pIdx * 4 + 1] = Float16(min(Float(buf[pIdx * 4 + 1]) * gain, 60000))
-            buf[pIdx * 4 + 2] = Float16(min(Float(buf[pIdx * 4 + 2]) * gain, 60000))
-        }
-        let effectiveClip = max(maxV * gain, 1.0)
-        let tex: MTLTexture? = buf.withUnsafeBytes { p in
-            guard let base = p.baseAddress else { return nil }
-            return r.makeInputHalf(bytes: base, width: w, height: h, bytesPerRow: rowBytes)
-        }
-        guard let valid = tex else { return nil }
-        return (valid, effectiveClip)
-    }
-
-    private func processRAW(dng: Data, look: Look, lensFNumber: Float, keepOriginal: Bool, renderer r: Renderer) {
-        guard let raw = CIRAWFilter(imageData: dng, identifierHint: nil) else { finish("RAW 解码失败"); return }
-        raw.boostAmount = 0
-        raw.extendedDynamicRangeAmount = 2
-        if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
-        guard let img = raw.outputImage,
-              let (tex, clip) = makeLinearTextureFromCI(img, renderer: r) else { finish("RAW 解码失败"); return }
-
-        var outputs: [Data] = []
-        if let out = r.processPhoto(input: tex, look: look, linearInput: true, clipLevel: clip, lensFNumber: lensFNumber, isHDRPlus: true),
-           let d = heif10Bit(out, orientation: .up) {
-            outputs.append(d)
-        }
-        if keepOriginal { outputs.append(dng) }
-        if outputs.isEmpty { finish("处理失败") } else { save(outputs) }
-    }
-
-    // MARK: - 位图工具
 
     static func extractBGRA(from photo: AVCapturePhoto) -> (Data, Int, Int, Int)? {
         if let pb = photo.pixelBuffer, CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA {
@@ -720,21 +820,13 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         return nil
     }
 
-    static func normalizedCGImage(from ui: UIImage) -> CGImage? {
-        if ui.imageOrientation == .up, let cg = ui.cgImage { return cg }
-        let fmt = UIGraphicsImageRendererFormat()
-        fmt.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: ui.size, format: fmt)
-        return renderer.image { _ in ui.draw(in: CGRect(origin: .zero, size: ui.size)) }.cgImage
-    }
-
     static func bgraData(from cg: CGImage) -> (Data, Int, Int, Int)? {
         let w = cg.width, h = cg.height, bpr = w * 4
         var data = Data(count: bpr * h)
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB)!
         let ok: Bool = data.withUnsafeMutableBytes { buf in
             guard let base = buf.baseAddress,
-                  let cs = CGColorSpace(name: CGColorSpace.sRGB),
-                  let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: cs,
+                  let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: p3,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             else { return false }
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -744,9 +836,9 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
     }
 
     static func cgImage(fromBGRA data: Data, _ w: Int, _ h: Int, _ bpr: Int) -> CGImage? {
-        guard let provider = CGDataProvider(data: data as CFData),
-              let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bpr, space: cs,
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bpr, space: p3,
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }

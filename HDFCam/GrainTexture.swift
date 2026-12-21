@@ -1,36 +1,29 @@
 import Foundation
 import Metal
 
-/// 预烘焙双物理场纹理（512×512，rgba16Float，无缝平铺）：
-/// - R 通道：非均匀布尔模型卤化银亮度颗粒（Newson et al. 2017）
-/// - G/B 通道：两路正交色度颗粒（模拟彩色负片三层感光乳剂微团）
-/// - A 通道：3D 镜前光学滤镜（黑丝绒 / 黑柔 / 微光）微米级碳粒与介质微珠焦散散斑场（带通空间频率，专供高光光斑与散景圆盘调制）
+/// 3D 镜前光学滤镜（天芬黑丝绒 / 黑柔 / 微光）微米级碳粒与介质微珠焦散散斑场（512×512，r16Float，无缝平铺）
+/// 移除了所有胶片卤化银颗粒，仅保留真实光学玻璃夹层微粒在强高光日冕与虚化光斑（Bokeh Disc）内的相位蚀刻纹理。
 enum GrainTexture {
     static let size = 512
 
     static func make(device: MTLDevice) -> MTLTexture? {
         let n = size
-        let r = field(seed: 0x9E3779B9, meanR: 1.6, coverage: 0.45, hpRadius: 4)
-        let g = field(seed: 0x85EBCA6B, meanR: 1.6, coverage: 0.45, hpRadius: 4)
-        let b = field(seed: 0xC2B2AE35, meanR: 1.6, coverage: 0.45, hpRadius: 4)
-        // 光学微珠焦散场：稍大粒径对数正态分布 + 带通滤波，消除低频脏斑与单像素噪点
-        let caustic = field(seed: 0xD1B54A32, meanR: 2.35, coverage: 0.34, hpRadius: 6)
+        let causticA = field(seed: 0xD1B54A32, meanR: 2.25, coverage: 0.34, hpRadius: 6)
+        let causticB = field(seed: 0x9E3779B9, meanR: 1.45, coverage: 0.28, hpRadius: 4)
 
-        var pixels = [Float16](repeating: 0, count: n * n * 4)
+        var pixels = [Float16](repeating: 0, count: n * n * 2)
         for i in 0..<(n * n) {
-            pixels[i * 4 + 0] = Float16(r[i])
-            pixels[i * 4 + 1] = Float16(g[i])
-            pixels[i * 4 + 2] = Float16(b[i])
-            pixels[i * 4 + 3] = Float16(caustic[i])
+            pixels[i * 2 + 0] = Float16(causticA[i])
+            pixels[i * 2 + 1] = Float16(causticB[i])
         }
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: n, height: n, mipmapped: false)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg16Float, width: n, height: n, mipmapped: false)
         d.usage = [.shaderRead]
         d.storageMode = .shared
         guard let tex = device.makeTexture(descriptor: d) else { return nil }
         pixels.withUnsafeBytes { buf in
             if let base = buf.baseAddress {
                 tex.replace(region: MTLRegionMake2D(0, 0, n, n), mipmapLevel: 0,
-                            withBytes: base, bytesPerRow: n * 4 * MemoryLayout<Float16>.size)
+                            withBytes: base, bytesPerRow: n * 2 * MemoryLayout<Float16>.size)
             }
         }
         return tex
