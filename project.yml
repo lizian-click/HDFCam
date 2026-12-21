@@ -13,8 +13,8 @@ targets:
       path: HDFCam/Info.plist
       properties:
         CFBundleDisplayName: 柔光机
-        CFBundleShortVersionString: "3.1"
-        CFBundleVersion: "8"
+        CFBundleShortVersionString: "3.2"
+        CFBundleVersion: "9"
         NSCameraUsageDescription: 用于 iPhone 17 Pro Max 原生广色域 P3 HDR 拍摄与理光/天芬光学柔光实时取景
         NSPhotoLibraryAddUsageDescription: 用于将原生 Display P3 Adaptive HDR 柔光成片保存到系统相册
         NSPhotoLibraryUsageDescription: 用于导入相册 HDR/RAW 原片叠加理光与天芬光学滤镜
@@ -28,6 +28,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.hdfcam.app
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "3.1"
-        CURRENT_PROJECT_VERSION: "8"
+        MARKETING_VERSION: "3.2"
+        CURRENT_PROJECT_VERSION: "9"
         ENABLE_USER_SCRIPT_SANDBOXING: NO

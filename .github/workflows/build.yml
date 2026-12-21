@@ -1,4 +1,4 @@
-name: 编译未签名 IPA (Verified P3 HDR v3.1)
+name: 编译未签名 IPA (Empirical Verified v3.2)
 
 on:
   push:
@@ -13,13 +13,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 运行端到端物理与位对齐校验
+        run: python3 calibration/verify_end_to_end.py
+
       - name: 安装 XcodeGen
         run: brew install xcodegen
 
       - name: 生成 Xcode 工程
         run: xcodegen generate
 
-      - name: 编译 Release (iOS 18+ / iPhone 17 Pro Max Adaptive HDR)
+      - name: 编译 Release (iOS 18+ / iPhone 17 Pro Max Adaptive HDR + GR IV Mono)
         run: |
           xcodebuild -project HDFCam.xcodeproj -target HDFCam -configuration Release \
             -sdk iphoneos SYMROOT="$PWD/build" \
@@ -30,12 +33,12 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Release-iphoneos/HDFCam.app Payload/
-          zip -qry HDFCam-3.1-Verified.ipa Payload
+          zip -qry HDFCam-3.2-EmpiricalVerified.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HDFCam-3.1-Verified-ipa
-          path: HDFCam-3.1-Verified.ipa
+          name: HDFCam-3.2-EmpiricalVerified-ipa
+          path: HDFCam-3.2-EmpiricalVerified.ipa
 
       - name: 发布到 GitHub Releases
         env:
@@ -44,9 +47,9 @@ jobs:
           TAG="ipa-${GITHUB_REF_NAME//\//-}"
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
-              --title "柔光机 v3.1 (Gemini × Claude 联合验收版)" \
-              --notes "iPhone 17 Pro Max 原生 Adaptive HDR (CIToneMapHeadroom + .hdrImage) + 纯理光/天芬光学滤镜 + 零拷贝显存管线。"
-          gh release upload "$TAG" HDFCam-3.1-Verified.ipa --clobber
+              --title "柔光机 v3.2 (Gemini × Claude 实测标定与理光黑白恢复版)" \
+              --notes "iPhone 17 Pro Max 原生 Adaptive HDR + 理光 GR IV Monochrome 全量恢复 + 理光 HDF / 天芬五款光学柔光镜实测标定。"
+          gh release upload "$TAG" HDFCam-3.2-EmpiricalVerified.ipa --clobber
           gh release edit "$TAG" \
-            --title "柔光机 v3.1 (Gemini × Claude 两轮审计修复版)" \
-            --notes "柔光机 v3.1（构建 ${GITHUB_SHA::7}）：经 Gemini × Claude 两轮代码审计修复全部静态 P0/P1/P2 问题（CIToneMapHeadroom + .hdrImage 自洽增益图、CIRenderDestination 显式坐标对齐、移除旧 MakerApple 元数据冲突、potentialEDRHeadroom 防死锁引导、零 CPU 拷贝纹理管线）。"
+            --title "柔光机 v3.2 (Gemini × Claude 实测标定与理光黑白全量恢复版)" \
+            --notes "柔光机 v3.2（构建 ${GITHUB_SHA::7}）：1) 全量恢复理光 GR IV Monochrome（6 档实测预设、590nm 红滤镜、原生 Display P3 光谱根多项式 ΔL*=2.87、ProRAW boost=0/LTM=0 真场景线性与 Photonic HEIC 双路径影调曲线、动态种子传感器颗粒、纯正 SDR 单色导出，支持与 HDF 或天芬自由混叠）；2) 理光 GR IV HDF 波动光学核蒸馏（误差 1.97%）+ 天芬五款光学柔光镜 Toyo 暗房基准标定（Black Pro-Mist 与 Glimmerglass 全四档实测，Pearlescent / Black Satin / Pure Satin 高档实测+低档幂律外推）+ 标定白 Wc=1.0, β=0.25 光瓣防过爆映射。"

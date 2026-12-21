@@ -11,6 +11,7 @@ private enum GlassTheme {
     static let textPrimary  = Color(red: 0.955, green: 0.960, blue: 0.972)
     static let textMuted    = Color(red: 0.545, green: 0.558, blue: 0.598)
     static let amberDot     = Color(red: 0.950, green: 0.665, blue: 0.220)
+    static let rubyRed      = Color(red: 0.878, green: 0.404, blue: 0.353) // GR IV Monochrome 590nm 红滤镜指示色
 
     static let rimGradient = LinearGradient(
         stops: [
@@ -108,7 +109,7 @@ struct ContentView: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
 
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
                 topFloatingBar
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
@@ -118,12 +119,17 @@ struct ContentView: View {
 
                 filterPillDock
 
+                if camera.look.mono != .off {
+                    grMonochromeQuickBar
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
                 floatingSculptedSliderBar
                     .padding(.horizontal, 16)
 
                 bottomShutterDock
                     .padding(.horizontal, 26)
-                    .padding(.bottom, 18)
+                    .padding(.bottom, 16)
                     .padding(.top, 2)
             }
 
@@ -169,8 +175,11 @@ struct ContentView: View {
     }
 
     private var apertureBadgeText: String {
-        if camera.selectedKind.isRicoh {
+        if camera.selectedKind.isRicohHDF {
             return String(format: "GR f/%.1f", camera.look.grAperture)
+        }
+        if camera.look.mono != .off {
+            return camera.look.redFilter ? "R25A 590" : "MONO"
         }
         return String(format: "f/%.2f", camera.activeLensFNumber)
     }
@@ -223,7 +232,7 @@ struct ContentView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(GlassTheme.amberDot)
+                            .fill(camera.look.redFilter && camera.look.mono != .off ? GlassTheme.rubyRed : GlassTheme.amberDot)
                             .frame(width: 5, height: 5)
                         Text(camera.engineMode == .photonicHDR ? "HDR" : "RAW")
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -261,7 +270,7 @@ struct ContentView: View {
                 } label: {
                     Text(apertureBadgeText)
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(camera.selectedKind.isRicoh ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                        .foregroundStyle((camera.selectedKind.isRicohHDF || camera.look.mono != .off) ? GlassTheme.textPrimary : GlassTheme.textMuted)
                         .padding(.leading, 8)
                         .padding(.trailing, 12)
                         .frame(height: 38)
@@ -323,7 +332,7 @@ struct ContentView: View {
 
             if camera.isBypassing {
                 VStack {
-                    Text("严格原片直通")
+                    Text("彩色原片直通")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(GlassTheme.textPrimary)
                         .padding(.horizontal, 14)
@@ -356,7 +365,7 @@ struct ContentView: View {
             VStack {
                 Spacer()
                 if camera.isEditingImport {
-                    Text("长按画面对比严格原片 · 点快门保存 P3 HDR")
+                    Text(camera.look.mono != .off ? "长按画面对比彩色原片 · 点快门保存 GR 黑白" : "长按画面对比严格原片 · 点快门保存 P3 HDR")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(GlassTheme.textMuted)
                         .padding(.horizontal, 14)
@@ -413,14 +422,14 @@ struct ContentView: View {
                         HStack(spacing: 5) {
                             if active && kind != .native {
                                 Circle()
-                                    .fill(GlassTheme.amberDot)
+                                    .fill(kind.isMonochrome ? Color.white.opacity(0.85) : GlassTheme.amberDot)
                                     .frame(width: 4.5, height: 4.5)
                             }
                             Text(kind.rawValue)
                                 .font(.system(size: 12.5, weight: active ? .semibold : .regular))
                                 .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
                         }
-                        .padding(.horizontal, 13)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background {
                             if active {
@@ -441,9 +450,70 @@ struct ContentView: View {
         }
     }
 
+    /// 理光 GR IV Monochrome 快捷影调与 590nm 内置红滤镜舱
+    private var grMonochromeQuickBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    camera.look.redFilter.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(camera.look.redFilter ? GlassTheme.rubyRed : Color.white.opacity(0.24))
+                            .frame(width: 5.5, height: 5.5)
+                        Text("红滤镜")
+                            .font(.system(size: 11.5, weight: camera.look.redFilter ? .semibold : .regular))
+                            .foregroundStyle(camera.look.redFilter ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background {
+                        if camera.look.redFilter {
+                            Capsule(style: .continuous)
+                                .fill(GlassTheme.rubyRed.opacity(0.22))
+                                .overlay(Capsule(style: .continuous).strokeBorder(GlassTheme.rubyRed.opacity(0.55), lineWidth: 0.7))
+                        }
+                    }
+                }
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.10))
+                    .frame(width: 0.8, height: 14)
+                    .padding(.horizontal, 2)
+
+                ForEach(GRMonoPreset.allCases.filter { $0 != .off }) { preset in
+                    let active = camera.look.mono == preset
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            camera.setMonoPreset(preset)
+                        }
+                    } label: {
+                        Text(preset.rawValue)
+                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background {
+                                if active {
+                                    Capsule(style: .continuous)
+                                        .fill(GlassTheme.innerPill)
+                                        .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.20), lineWidth: 0.6))
+                                }
+                            }
+                    }
+                }
+            }
+            .padding(3.5)
+            .modifier(LiquidGlassCapsuleModifier())
+            .padding(.horizontal, 16)
+        }
+    }
+
     private var floatingSculptedSliderBar: some View {
         HStack(spacing: 12) {
-            if camera.selectedKind == .native {
+            if camera.selectedKind == .native && camera.look.mono == .off {
                 Image(systemName: "plusminus.circle")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(GlassTheme.textMuted)
@@ -478,7 +548,7 @@ struct ContentView: View {
                 Text(camera.primaryDisplayValue)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(GlassTheme.textPrimary.opacity(0.88))
-                    .frame(minWidth: 74, alignment: .trailing)
+                    .frame(minWidth: 78, alignment: .trailing)
             }
 
             Button {
@@ -672,10 +742,10 @@ private struct OpticalBenchSheet: View {
 
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("光学滤镜叠装台")
+                    Text("光学与感光叠装台")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(GlassTheme.textPrimary)
-                    Text("Apple Photonic P3 HDR · 理光 & 天芬光学组")
+                    Text("Apple Photonic P3 HDR · 理光 HDF/黑白 · 天芬实测组")
                         .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(GlassTheme.textMuted)
                 }
@@ -708,7 +778,7 @@ private struct OpticalBenchSheet: View {
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
-                    benchGroup(title: "APPLE 17 PRO MAX 线性色彩链路") {
+                    benchGroup(title: "APPLE 17 PRO MAX 采集与标定白链路") {
                         HStack(spacing: 6) {
                             ForEach(CaptureEngineMode.allCases) { mode in
                                 if mode != .proRAW || camera.rawSupported {
@@ -742,13 +812,98 @@ private struct OpticalBenchSheet: View {
                         benchSlider("线性亮度微调", $camera.look.exposure, -1.2...1.2) {
                             String(format: "%+.2f 档", $0)
                         }
+                        benchSlider("HDR 光瓣标定白折算 β", $camera.look.hdrLobeBeta, 0.10...0.60) {
+                            String(format: "%.2f", $0)
+                        }
                     }
 
-                    benchGroup(title: "RICOH 理光 HDF 光学组") {
+                    benchGroup(title: "RICOH GR IV 黑白感光组（DNG & 24色卡实测，可叠任意光学镜）") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                ForEach(GRMonoPreset.allCases) { preset in
+                                    let active = camera.look.mono == preset
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        camera.setMonoPreset(preset)
+                                    } label: {
+                                        Text(preset.rawValue)
+                                            .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                            .foregroundStyle(active ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 7)
+                                            .background {
+                                                if active {
+                                                    Capsule()
+                                                        .fill(GlassTheme.innerPill)
+                                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                            .padding(3)
+                            .background(Capsule().fill(Color.black.opacity(0.32)))
+                        }
+
+                        if camera.look.mono != .off {
+                            HStack(spacing: 8) {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    camera.look.redFilter.toggle()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(camera.look.redFilter ? GlassTheme.rubyRed : Color.white.opacity(0.22))
+                                            .frame(width: 6, height: 6)
+                                        Text(camera.look.redFilter ? "590nm 红滤镜：开" : "590nm 红滤镜：关")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(camera.look.redFilter ? GlassTheme.textPrimary : GlassTheme.textMuted)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        Capsule().fill(camera.look.redFilter ? GlassTheme.rubyRed.opacity(0.20) : Color.black.opacity(0.30))
+                                    )
+                                }
+
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    camera.look.monoLight = (camera.look.monoLight == .daylight) ? .tungsten : .daylight
+                                } label: {
+                                    Text("光谱：\(camera.look.monoLight.rawValue)")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(GlassTheme.textPrimary.opacity(0.88))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(Capsule().fill(Color.black.opacity(0.30)))
+                                }
+                            }
+
+                            benchSlider("影调对比度", $camera.look.monoContrast, -4.0...4.0) {
+                                String(format: "%+.1f", $0)
+                            }
+                            benchSlider("冷暖调色（中间调）", $camera.look.monoToning, -4.0...4.0) {
+                                abs($0) < 0.15 ? "中性 0" : ($0 > 0 ? String(format: "暖棕 +%.1f", $0) : String(format: "冷蓝 %.1f", $0))
+                            }
+                            benchSlider("传感器颗粒强度", $camera.look.monoGrain, 0...3.0) {
+                                $0 < 0.05 ? "关" : String(format: "%.1f", $0)
+                            }
+                            if camera.look.monoGrain >= 0.05 {
+                                benchSlider("颗粒尺寸（1细 · 2标准 · 3粗）", $camera.look.monoGrainSize, 1.0...3.0) {
+                                    String(format: "%.1f", $0)
+                                }
+                            }
+                            benchSlider("无马赛克锐度补偿", $camera.look.monoDetail, 0...2.0) {
+                                String(format: "%.2f×", $0)
+                            }
+                        }
+                    }
+
+                    benchGroup(title: "RICOH 理光 HDF 光学组（波动光学核蒸馏 + 样张校准）") {
                         benchSlider("GR IV HDF 强度", $camera.look.hdf, 0...1.35) {
                             $0 < 0.02 ? "关" : String(format: "%.2f", $0)
                         }
-                        benchSlider("虚拟 GR 光阑光圈", $camera.look.grAperture, 2.0...11.0) {
+                        benchSlider("虚拟 GR 光阑光圈（风格）", $camera.look.grAperture, 2.0...11.0) {
                             String(format: "f/%.1f", $0)
                         }
                         benchSlider("HDF 圆顶折射宽晕", $camera.look.hdfWide, 0...1.0) {
@@ -756,19 +911,19 @@ private struct OpticalBenchSheet: View {
                         }
                     }
 
-                    benchGroup(title: "TIFFEN 天芬电影滤镜组（支持混叠）") {
-                        benchSlider("黑丝绒 Black Satin", $camera.look.blackSatin, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("珠光 Pearlescent", $camera.look.pearl, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("微光 Glimmerglass", $camera.look.glimmer, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("黑柔 Black Pro-Mist", $camera.look.bpm, 0...4.0) { tiffenGrade($0) }
-                        benchSlider("柔缎 Pure Satin", $camera.look.satin, 0...4.0) { tiffenGrade($0) }
+                    benchGroup(title: "TIFFEN 天芬电影滤镜组（Toyo 暗房基准标定，支持混叠）") {
+                        benchSlider("黑柔 Black Pro-Mist（全四档实测）", $camera.look.bpm, 0...4.0) { tiffenGrade($0) }
+                        benchSlider("微光 Glimmerglass（全四档实测）", $camera.look.glimmer, 0...4.0) { tiffenGrade($0) }
+                        benchSlider("珠光 Pearlescent（1/2~1实测·低档外推）", $camera.look.pearl, 0...4.0) { tiffenGrade($0) }
+                        benchSlider("黑丝绒 Black Satin（1档实测·低档外推）", $camera.look.blackSatin, 0...4.0) { tiffenGrade($0) }
+                        benchSlider("柔缎 Pure Satin（实测强度排序·低档外推）", $camera.look.satin, 0...4.0) { tiffenGrade($0) }
                     }
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 38)
             }
         }
-        .frame(maxHeight: UIScreen.main.bounds.height * 0.62)
+        .frame(maxHeight: UIScreen.main.bounds.height * 0.68)
         .background {
             ZStack {
                 sheetShape.fill(.ultraThinMaterial)

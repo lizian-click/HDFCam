@@ -1,18 +1,27 @@
-# 柔光机 v3.1 (Gemini × Claude 联合审计修复版)
+# 柔光机 v3.2 (Gemini × Claude 实测标定与理光黑白全量恢复版)
 
-面向 **iPhone 17 Pro Max (iOS 18+)** 的广色域 Display P3 自适应 HDR 柔光相机，仅包含**理光（Ricoh）**与**天芬（Tiffen）**光学柔光滤镜模拟（SwiftUI 暗色高斯毛玻璃界面 + 纯 Metal 计算管线）。
+面向 **iPhone 17 Pro Max (iOS 18+)** 的广色域 Display P3 自适应 HDR 光学柔光与单色相机，完整包含 **理光（Ricoh GR IV HDF / GR IV Monochrome）** 与 **天芬（Tiffen 五款电影柔光镜）** 的物理管线模拟（SwiftUI 液态暗色毛玻璃界面 + 全程 GPU 私有显存零拷贝 Metal 管线）。
 
-## 核心管线（v3.1 联合审计修复后）
+## 核心管线（v3.2 联合实测核验定稿）
 
-1. **Apple 标准 Adaptive HDR 链路（WWDC24 10177 `CIToneMapHeadroom` + `.hdrImage`）**
-   - 采集支持 **原生 HDR**（Photonic Engine `.hevc` + `CIImageOption.expandToHDR` 展开线性 Display P3 高光余量）与 **Apple ProRAW**（16-bit 线性原片）。
-   - Metal 在 `Extended Linear Display P3` 线性域完成散射后，由 CoreImage `CIToneMapHeadroom` 生成数学匹配的 SDR Display P3 底图，并传入 `CIImageRepresentationOption.hdrImage` 由系统按 `HDR / SDR` 重新计算并内嵌 ISO 21496-1 自适应 HDR 增益图（原生 HDR 与 ProRAW 共用同一导出链路，无双重增益，无高光硬削顶）。
-   - **GPU 零拷贝管线**：通过 `CIContext.render(_:to: MTLTexture)` 与 `CIImage(mtlTexture:)` 全程在 GPU 私有显存上流转，拍照时跳过无用的 `aux` 缓冲分配与 CPU 往返拷贝，24MP 峰值内存降低约 70%。
+1. **理光 GR IV Monochrome 全量恢复与双路径校准**
+   - **原生 Display P3 光谱响应**：基于 4 µm BSI 硅吸收率 × 630 nm IR 截止 × 590 nm 内置红滤镜，直接在 Apple Linear Display P3 (`D65`) 原色上拟合 4 组（日光/钨丝灯 × 红滤镜开/关）6 项 Finlayson 根多项式，消除 `P3 → sRGB` 负值截断；在 DPReview 真机 24 色卡上端到端误差 **`ΔL* = 2.87`**（普通去色 `6.84`）。
+   - **双路径影调曲线（避免双重 S 曲线）**：
+     - **ProRAW 路径**：`CIRAWFilter` 设 `boostAmount = 0, boostShadowAmount = 0, localToneMapAmount = 0` 获取真实场景线性光，直接走 8 组真机 DNG+JPEG 标定的 `[-4.5 .. +4.0 EV]` 65 点 `HDR_STOPS_LUT`（`-4 EV` 以下严格与光强成正比）。
+     - **原生 Photonic HEIC / 实时取景路径**：走显示参考 `ENGINE_LUT[65]`，并将 `> 0.863` 的 Apple HDR / 780 参数 MLP 高光余量平滑展开至 `ENGINE_LUT[60..64]` 长肩部。
+   - **全套机内控制与混叠**：完整包含 `标准 / 柔和 / 硬朗 Solid / 高对比 / 颗粒 Grainy / HDR调` 6 档实测预设（asobinet 同机位标定）、DPReview 无马赛克 MTF 锐度补偿、传感器尺度双频 PCG 动态种子颗粒（取景逐帧更新种子、拍照随机种子、导入预览固定种子）与中间调冷暖调色；支持独立 `GR 黑白`、`HDF 黑白` 或与任意天芬镜片自由叠装，导出与真机一致的纯正 SDR Display P3 单色 HEIC。
 
-2. **所见即所得（WYSIWYG）实时取景**
-   - 逐帧读取 `kCVImageBufferColorPrimariesKey`，对非 P3 缓冲自动执行 CIE `Linear sRGB → Linear Display P3` 3×3 原色变换。
-   - 780 参数轻量 MLP 仅用于补偿 8-bit 取景流与无增益图老照片的削顶高光，上限约束在 `+3.0 EV`（`8×` 线性余量），与 Apple 原生照片典型 Gain Map 动态上限对齐；取景器动态读取 `UIScreen.currentEDRHeadroom` 做平滑肩部滚落。
+2. **标定白光瓣尺度约束（`Wc = 1.0, β = 0.25`）与 Apple Adaptive HDR**
+   - 实验室与真机评测样张中的光源处于显示参考白点 `1.0` 附近；散射光瓣输入统一经过色相保持的分段映射 `L_cal = 1.0 + β·(L - 1.0)`（`L > 1.0`），合成侧通过精确逆映射 `recoverFullHDR` 无损还原锐利高光灯芯，确保 SDR 场景与实测样张 1:1 对齐，同时在 4×~8× 线性 HDR 光源下光晕随亮度自然延展而不失控。
+   - 彩色模式采用 WWDC24 `CIToneMapHeadroom` + `CIImageRepresentationOption.hdrImage` 生成自洽的 ISO 21496-1 自适应 HDR 增益图。
 
-3. **理光 & 天芬滤镜组（严格总能量守恒 $f_{\text{core}} + f_{\text{scatter}} + Y_{\text{veil}} \equiv 1.0$）**
-   - **理光 GR IV HDF**：近段双高斯（按理光官方与实拍开/关样张校准）+ 可选远场宽晕（对应 `hdfsim` 球冠折射盘包络）+ 虚拟 GR 光圈风格响应（默认 `f/2.8`）。
-   - **天芬光学风格预设**：`黑丝绒 Black Satin`、`珠光 Pearlescent`、`微光 Glimmerglass`、`黑柔 Black Pro-Mist`、`柔缎 Pure Satin`（参考评测对照图设定的多瓣散射、P3 亮度归一化色度偏置、遮幕眩光与 `%H` 分辨率无关柔化）。
+3. **光学散射参数溯源表（严格总能量守恒 $f_{\text{core}} + f_{\text{scatter}} + Y_{\text{veil}} \equiv 1.0$）**
+
+| 滤镜 | 1/8 | 1/4 | 1/2 | 1 | 光瓣核 (%H) | 数据溯源与边界说明 |
+| :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| **Ricoh GR IV HDF** | — | — | — | `0.266` | `0.386, 0.815` (+可选宽晕 `6.8, 11.5`) | `ricoh-hdf-shader` 波动光学核蒸馏（径向累积误差 `1.97%`）+ 3 组实拍开关样张近场校准 |
+| **Tiffen Black Pro-Mist** | `0.041` | `0.116` | `0.197` | `0.358` | `0.50, 1.85, 5.60, 14.0` | Toyo 同机位暗房 **全四档直接实测** + 消黑位本征暖调 |
+| **Tiffen Glimmerglass** | `0.018` | `0.029` | `0.049` | `0.098` | `0.50, 1.85, 5.60, 14.0` | Toyo 同机位暗房 **全四档直接实测**，`soften = 0` 保留锐利细节 |
+| **Tiffen Pearlescent** | `0.062*` | `0.097*` | `0.150` | `0.228` | `0.50, 1.85, 5.60, 14.0` | `1/2, 1, 2` 三档实测（`0.150, 0.228, 0.361`）；`*1/8, 1/4` 按幂指数 `0.634` 外推 |
+| **Tiffen Black Satin** | `0.035*` | `0.045*` | `0.052*` | `0.060` | `0.50, 1.85, 5.60, 14.0` | `1, 2, 3` 三档实测（`0.060, 0.067, 0.105`）；`*1/8~1/2` 按幂指数 `0.51` 外推 |
+| **Tiffen Pure Satin** | `0.032*` | `0.051*` | `0.081*` | `0.129` | `0.50, 1.85, 5.60, 14.0` | 按 Toyo 实测光晕强度排序（`0.129, 0.209, 0.270`）；`*1/8~1/2` 按幂指数 `0.672` 外推 |

@@ -21,7 +21,6 @@ struct LensOption: Identifiable, Hashable {
     let nominalFNumber: Float
 }
 
-/// 保证 PhotosPicker 导入原始未转码图像字节流（完整保留内嵌 ISO/Apple HDR Gain Map 与 RAW 数据）
 struct ImportedPhotoPayload: Transferable {
     let data: Data
     static var transferRepresentation: some TransferRepresentation {
@@ -49,7 +48,16 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
     @Published var look: Look = Look.preset(for: CameraManager.savedKind) {
-        didSet { syncSnapshot(); if isEditingImport { redrawImportedPreview() } }
+        didSet {
+            syncSnapshot()
+            if isEditingImport {
+                if let rawD = importedRawData, (look.mono != .off) != importedSceneLinearRaw {
+                    reloadImportedRawMode(rawD, forMonochrome: look.mono != .off)
+                } else {
+                    redrawImportedPreview()
+                }
+            }
+        }
     }
 
     static var savedKind: OpticalFilterKind {
@@ -73,7 +81,9 @@ final class CameraManager: NSObject, ObservableObject {
 
     @Published var isEditingImport = false { didSet { syncSnapshot() } }
     private var importedTexture: MTLTexture?
+    private var importedRawData: Data?
     private var importedHasNativeHDR = false
+    private var importedSceneLinearRaw = false
     private var importedHeadroom: Float = 1.0
     private var importedProperties: [String: Any] = [:]
 
@@ -91,7 +101,6 @@ final class CameraManager: NSObject, ObservableObject {
     private var photoDims = CMVideoDimensions(width: 0, height: 0)
     private var edrTimer: Timer?
 
-    // 严格线程安全快照（彻底消除 videoQueue 跨线程读 @Published 主线程属性的数据竞争）
     private let stateLock = NSLock()
     private var snapshot = PreviewThreadSnapshot(
         look: Look.preset(for: CameraManager.savedKind),
@@ -111,8 +120,6 @@ final class CameraManager: NSObject, ObservableObject {
         return CIContext(options: [.workingColorSpace: cs, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false])
     }()
 
-    /// R4 防死锁：在尚未输出 >1.0 像素前 iOS 的 currentEDRHeadroom 常停留在 1.0；
-    /// 结合 potentialEDRHeadroom 判断硬件与低电量状态，允许时以 2.2× 唤醒 XDR 背光并跟随实测余量封顶于 3.5×
     private static func queryEffectiveScreenEDR() -> Float {
         let cur = Float(UIScreen.main.currentEDRHeadroom)
         let pot = Float(UIScreen.main.potentialEDRHeadroom)
@@ -125,7 +132,7 @@ final class CameraManager: NSObject, ObservableObject {
         let edr = Self.queryEffectiveScreenEDR()
         stateLock.lock()
         snapshot.look = look
-        snapshot.isNative = (selectedKind == .native)
+        snapshot.isNative = (selectedKind == .native && look.mono == .off)
         snapshot.isEditingImport = isEditingImport
         snapshot.xdrPreview = xdrPreview
         snapshot.screenEDR = edr
@@ -152,42 +159,59 @@ final class CameraManager: NSObject, ObservableObject {
         look = next
     }
 
+    func setMonoPreset(_ preset: GRMonoPreset) {
+        var next = look
+        next.mono = preset
+        if preset != .off {
+            next.monoGrain = preset.params.defaultGrain
+        }
+        look = next
+    }
+
     var primaryIntensity: Float {
         get {
             switch selectedKind {
-            case .native:      return 0
-            case .ricohHDF:    return look.hdf
-            case .ricohNight:  return look.hdf
-            case .blackSatin:  return look.blackSatin
-            case .pearlescent: return look.pearl
-            case .glimmer:     return look.glimmer
-            case .blackMist:   return look.bpm
-            case .tiffenSatin: return look.satin
+            case .native:       return 0
+            case .ricohHDF:     return look.hdf
+            case .ricohMono:    return look.monoContrast
+            case .ricohHDFMono: return look.hdf
+            case .ricohNight:   return look.hdf
+            case .blackSatin:   return look.blackSatin
+            case .pearlescent:  return look.pearl
+            case .glimmer:      return look.glimmer
+            case .blackMist:    return look.bpm
+            case .tiffenSatin:  return look.satin
             }
         }
         set {
             switch selectedKind {
-            case .native:      break
-            case .ricohHDF:    look.hdf = newValue
-            case .ricohNight:  look.hdf = newValue
-            case .blackSatin:  look.blackSatin = newValue
-            case .pearlescent: look.pearl = newValue
-            case .glimmer:     look.glimmer = newValue
-            case .blackMist:   look.bpm = newValue
-            case .tiffenSatin: look.satin = newValue
+            case .native:       break
+            case .ricohHDF:     look.hdf = newValue
+            case .ricohMono:    look.monoContrast = newValue
+            case .ricohHDFMono: look.hdf = newValue
+            case .ricohNight:   look.hdf = newValue
+            case .blackSatin:   look.blackSatin = newValue
+            case .pearlescent:  look.pearl = newValue
+            case .glimmer:      look.glimmer = newValue
+            case .blackMist:    look.bpm = newValue
+            case .tiffenSatin:  look.satin = newValue
             }
         }
     }
 
     var primaryRange: ClosedRange<Float> {
-        selectedKind.isRicoh ? (0...1.35) : (0...4.0)
+        if selectedKind == .ricohMono { return -4.0...4.0 }
+        return selectedKind.isRicohHDF ? (0...1.35) : (0...4.0)
     }
 
     var primaryDisplayValue: String {
         switch selectedKind {
         case .native:
             return "OFF"
-        case .ricohHDF, .ricohNight:
+        case .ricohMono:
+            let rf = look.redFilter ? "·红" : ""
+            return "\(look.mono.rawValue)\(rf) \(String(format: "%+.1f", look.monoContrast))"
+        case .ricohHDF, .ricohHDFMono, .ricohNight:
             let v = look.hdf
             if v < 0.02 { return "关" }
             return String(format: "%.2f · f/%.1f", v, look.grAperture)
@@ -332,11 +356,6 @@ final class CameraManager: NSObject, ObservableObject {
             dev.unlockForConfiguration()
         } catch {}
 
-        let isP3 = (dev.activeColorSpace == .P3_D65)
-        stateLock.lock()
-        snapshot.deviceIsP3 = isP3
-        stateLock.unlock()
-
         let fnum = dev.lensAperture
         DispatchQueue.main.async {
             self.rawSupported = rawOK
@@ -418,7 +437,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 拍照采集（Apple 原生 Photonic Engine HEIC / Apple ProRAW 16-bit 线性原片）
+    // MARK: - 拍照采集
 
     func capture() {
         if isEditingImport {
@@ -451,14 +470,23 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 零 CPU 拷贝解码 Apple 原生 HDR / ProRAW 到 GPU 私有纹理
+    // MARK: - 零 CPU 拷贝解码（Claude §4.2：ProRAW 在 GR IV 黑白下关闭 Apple boostAmount 以获取真实场景线性光）
 
-    private func decodeToGPUTexture(_ data: Data, isRawDNG: Bool, renderer r: Renderer) -> (MTLTexture, Float, Bool, [String: Any])? {
+    private func decodeToGPUTexture(_ data: Data, isRawDNG: Bool, forMonochrome: Bool, renderer r: Renderer) -> (MTLTexture, Float, Bool, Bool, [String: Any])? {
         if isRawDNG, let raw = CIRAWFilter(imageData: data, identifierHint: nil) {
-            raw.boostAmount = 1.0
-            raw.extendedDynamicRangeAmount = 2.0
+            if forMonochrome {
+                raw.boostAmount = 0.0
+                raw.boostShadowAmount = 0.0
+                if raw.isLocalToneMapSupported {
+                    raw.localToneMapAmount = 0.0
+                }
+                raw.extendedDynamicRangeAmount = 2.0
+            } else {
+                raw.boostAmount = 1.0
+                raw.extendedDynamicRangeAmount = 2.0
+            }
             if let ci = raw.outputImage, let (tex, headroom) = renderCIToGPUPrivateTexture(ci, renderer: r) {
-                return (tex, max(headroom, 4.0), true, Self.sanitizedProperties(ci.properties))
+                return (tex, max(headroom, 3.0), true, forMonochrome, Self.sanitizedProperties(ci.properties))
             }
         }
 
@@ -469,17 +497,16 @@ final class CameraManager: NSObject, ObservableObject {
         if let hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]),
            let (tex, headroom) = renderCIToGPUPrivateTexture(hdrCI, renderer: r) {
             let nativeHDR = hasAuxGainMap || headroom > 1.08
-            return (tex, max(headroom, 1.0), nativeHDR, props)
+            return (tex, max(headroom, 1.0), nativeHDR, false, props)
         }
 
         if let sdrCI = baseCI,
            let (tex, headroom) = renderCIToGPUPrivateTexture(sdrCI, renderer: r) {
-            return (tex, max(headroom, 1.0), false, props)
+            return (tex, max(headroom, 1.0), false, false, props)
         }
         return nil
     }
 
-    /// 直接在 GPU 上通过 CIRenderDestination(isFlipped = true) 显式将 CIImage 顶部对齐到 MTLTexture 第 0 行（零 CPU 拷贝，根除上下颠倒歧义），并用 CIAreaMaximum 测出精确全局峰值
     private func renderCIToGPUPrivateTexture(_ img: CIImage, renderer r: Renderer) -> (MTLTexture, Float)? {
         let shifted = img.transformed(by: CGAffineTransform(translationX: -img.extent.origin.x, y: -img.extent.origin.y))
         let w = Int(floor(shifted.extent.width)), h = Int(floor(shifted.extent.height))
@@ -490,7 +517,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         let bounds = CGRect(x: 0, y: 0, width: w, height: h)
         let dest = CIRenderDestination(mtlTexture: gpuTex, commandBuffer: cmd)
-        dest.isFlipped = true // 显式把 CI 视觉顶部写入 Metal 纹理第 0 行（左上原点），取景器直显与导出侧单次 .downMirrored 均严格正立
+        dest.isFlipped = true
         dest.colorSpace = cs
         guard (try? p3LinearContext.startTask(toRender: shifted, from: bounds, to: dest, at: .zero)) != nil else {
             return nil
@@ -498,7 +525,6 @@ final class CameraManager: NSObject, ObservableObject {
         cmd.commit()
         cmd.waitUntilCompleted()
 
-        // 优先读取 iOS 18 CoreImage 原生 contentHeadroom；若未知则用 GPU CIAreaMaximum 归约到 1×1 像素精确读取全局极值（不漏单像素点光源）
         var peak: Float = Float(img.contentHeadroom)
         if peak <= 1.01 {
             let maxFilter = CIFilter.areaMaximum()
@@ -522,7 +548,6 @@ final class CameraManager: NSObject, ObservableObject {
     private static func sanitizedProperties(_ props: [String: Any]) -> [String: Any] {
         var out = props
         out[kCGImagePropertyOrientation as String] = 1
-        // R3：剔除旧图的 {MakerApple} 私有增益图字典，避免与 CoreImage 新生成的自适应 HDR 增益图元数据冲突
         out.removeValue(forKey: kCGImagePropertyMakerAppleDictionary as String)
         out.removeValue(forKey: "{MakerApple}")
         if var tiff = out[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
@@ -532,14 +557,18 @@ final class CameraManager: NSObject, ObservableObject {
         return out
     }
 
-    // MARK: - Apple WWDC24 10177 官方标准 Adaptive HDR 导出（CIToneMapHeadroom + .hdrImage，彻底根除双重增益与 ProRAW HDR 丢失！）
+    // MARK: - HEIC 导出（彩色走 CIToneMapHeadroom + .hdrImage 自适应增益图；GR IV 黑白忠实原机导出纯正 SDR 单色 HEIC）
 
-    private func encodeAdaptiveHDRHEIC(hdrCI: CIImage, sourceHeadroom: Float, properties: [String: Any]) -> Data? {
+    private func encodePhotoHEIC(hdrCI: CIImage, sourceHeadroom: Float, isMonochrome: Bool, properties: [String: Any]) -> Data? {
         let p3Space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB)!
         let qualityKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-        let peak = min(max(sourceHeadroom, 1.0), 8.0)
 
-        // 使用 iOS 18 内置 CIToneMapHeadroom 从散射后的线性 HDR 成片生成严格匹配的 SDR Display P3 底图
+        if isMonochrome {
+            let monoWithProps = properties.isEmpty ? hdrCI : hdrCI.settingProperties(properties)
+            return p3LinearContext.heifRepresentation(of: monoWithProps, format: .RGBA8, colorSpace: p3Space, options: [qualityKey: 0.95])
+        }
+
+        let peak = min(max(sourceHeadroom, 1.0), 8.0)
         let tm = CIFilter.toneMapHeadroom()
         tm.inputImage = hdrCI
         tm.sourceHeadroom = peak
@@ -547,7 +576,6 @@ final class CameraManager: NSObject, ObservableObject {
         let sdrBase = (tm.outputImage ?? hdrCI).cropped(to: hdrCI.extent)
         let sdrWithProps = properties.isEmpty ? sdrBase : sdrBase.settingProperties(properties)
 
-        // 传入 .hdrImage: hdrCI，由 CoreImage 按 O / sdrBase 重新生成数学严格自洽的 ISO 21496-1 自适应 HDR 增益图（原生 HDR 与 ProRAW 共用！）
         var opts: [CIImageRepresentationOption: Any] = [qualityKey: 0.95]
         if peak > 1.04 {
             opts[.hdrImage] = hdrCI
@@ -560,13 +588,16 @@ final class CameraManager: NSObject, ObservableObject {
     func loadImportedPhotoData(_ data: Data, isRawDNG: Bool) {
         guard let r = renderer else { return }
         busy = true
+        let wantMono = (look.mono != .off)
         photoQueue.async {
-            guard let (tex, headroom, hasHDR, props) = self.decodeToGPUTexture(data, isRawDNG: isRawDNG, renderer: r) else {
+            guard let (tex, headroom, hasHDR, sceneLin, props) = self.decodeToGPUTexture(data, isRawDNG: isRawDNG, forMonochrome: wantMono, renderer: r) else {
                 self.finish("图像解码失败")
                 return
             }
             self.importedTexture = tex
+            self.importedRawData = isRawDNG ? data : nil
             self.importedHasNativeHDR = hasHDR
+            self.importedSceneLinearRaw = sceneLin
             self.importedHeadroom = headroom
             self.importedProperties = props
             DispatchQueue.main.async {
@@ -577,22 +608,44 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    private func reloadImportedRawMode(_ rawData: Data, forMonochrome: Bool) {
+        guard let r = renderer else { return }
+        photoQueue.async {
+            guard let (tex, headroom, hasHDR, sceneLin, props) = self.decodeToGPUTexture(rawData, isRawDNG: true, forMonochrome: forMonochrome, renderer: r) else {
+                return
+            }
+            self.importedTexture = tex
+            self.importedHasNativeHDR = hasHDR
+            self.importedSceneLinearRaw = sceneLin
+            self.importedHeadroom = headroom
+            self.importedProperties = props
+            DispatchQueue.main.async {
+                self.redrawImportedPreview()
+            }
+        }
+    }
+
     func redrawImportedPreview() {
         guard isEditingImport, let tex = importedTexture, let layer = metalLayer, let r = renderer else { return }
         let snap = readSnapshot()
-        let edr: Float = snap.xdrPreview ? min(max(snap.screenEDR, 1.0), 4.0) : 1.0
+        let isMono = (snap.look.mono != .off)
+        let edr: Float = (snap.xdrPreview && !isMono) ? min(max(snap.screenEDR, 1.0), 4.0) : 1.0
         let clip = importedHeadroom
+        let sceneLin = importedSceneLinearRaw
         let boost: Float = (importedHasNativeHDR || snap.isNative || snap.bypass) ? 0.0 : 0.75
         videoQueue.async {
-            r.renderTextureToLayer(input: tex, linearInput: true, inputIsSRGB: false, clipLevel: clip,
+            // 导入预览使用固定种子 1.0，方便精确对比颗粒与参数微调（Claude §4.4）
+            r.renderTextureToLayer(input: tex, linearInput: true, sceneLinearRaw: sceneLin,
+                                   inputIsSRGB: false, clipLevel: clip,
                                    neuralBoost: boost, look: snap.look, bypass: snap.bypass,
-                                   edrHeadroom: edr, layer: layer)
+                                   edrHeadroom: edr, grainSeed: 1.0, layer: layer)
         }
     }
 
     func exitImportMode() {
         isEditingImport = false
         importedTexture = nil
+        importedRawData = nil
         importedProperties = [:]
     }
 
@@ -600,15 +653,19 @@ final class CameraManager: NSObject, ObservableObject {
         guard let tex = importedTexture, let r = renderer else { return }
         busy = true
         let snap = readSnapshot()
+        let isMono = (snap.look.mono != .off)
         let clip = importedHeadroom
+        let sceneLin = importedSceneLinearRaw
         let boost: Float = (importedHasNativeHDR || snap.isNative) ? 0.0 : 0.75
-        let targetHeadroom: Float = importedHasNativeHDR ? min(max(clip, 1.5), 8.0) : (snap.isNative ? 1.0 : 4.0)
+        let targetHeadroom: Float = isMono ? 1.0 : (importedHasNativeHDR ? min(max(clip, 1.5), 8.0) : (snap.isNative ? 1.0 : 3.5))
         let props = importedProperties
+        let seed = Float.random(in: 1...30000)
         photoQueue.async {
-            if let hdrCI = r.processPhotoZeroCopy(input: tex, look: snap.look, clipLevel: clip,
-                                                  neuralBoost: boost, edrHeadroom: targetHeadroom),
-               let d = self.encodeAdaptiveHDRHEIC(hdrCI: hdrCI, sourceHeadroom: targetHeadroom, properties: props) {
-                self.save([d])
+            if let hdrCI = r.processPhotoZeroCopy(input: tex, sceneLinearRaw: sceneLin, look: snap.look,
+                                                  clipLevel: clip, neuralBoost: boost,
+                                                  edrHeadroom: targetHeadroom, grainSeed: seed),
+               let d = self.encodePhotoHEIC(hdrCI: hdrCI, sourceHeadroom: targetHeadroom, isMonochrome: isMono, properties: props) {
+                self.save([d], isMono: isMono)
             } else {
                 self.finish("导出失败")
             }
@@ -623,7 +680,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func save(_ datas: [Data]) {
+    private func save(_ datas: [Data], isMono: Bool) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 self.finish("请在设置中开启相册权限"); return
@@ -633,13 +690,13 @@ final class CameraManager: NSObject, ObservableObject {
                     PHAssetCreationRequest.forAsset().addResource(with: .photo, data: d, options: nil)
                 }
             }) { ok, _ in
-                self.finish(ok ? "已保存 P3 HDR" : "保存失败")
+                self.finish(ok ? (isMono ? "已保存 GR 黑白" : "已保存 P3 HDR") : "保存失败")
             }
         }
     }
 }
 
-// MARK: - 实时取景回调（完全无锁竞争 + 动态屏幕 EDR + 自动检测缓冲区原色）
+// MARK: - 实时取景回调
 
 extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -657,8 +714,8 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             isP3 = snap.deviceIsP3
         }
 
-        let edr: Float = snap.xdrPreview ? min(max(snap.screenEDR, 1.0), 3.5) : 1.0
-        // 原生档位或长按对比时关闭 MLP 高光外推，避免原生预览比实拍更 HDR；开滤镜时按 0.65（≈ +1.95 EV = 3.86×）对齐苹果典型增益图余量
+        let isMono = (snap.look.mono != .off)
+        let edr: Float = (snap.xdrPreview && !isMono) ? min(max(snap.screenEDR, 1.0), 3.5) : 1.0
         let boost: Float = (snap.isNative || snap.bypass) ? 0.0 : 0.65
         r.renderPreview(pixelBuffer: pb, inputIsSRGB: !isP3, neuralBoost: boost,
                         look: snap.look, bypass: snap.bypass, edrHeadroom: edr, layer: layer)
@@ -676,25 +733,26 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         let snap = readSnapshot()
         let look = snap.look
         let kind = selectedKind
+        let isMono = (look.mono != .off)
         let keepOriginal = saveOriginal
         let isRaw = photo.isRawPhoto
 
-        // 原生无滤镜且未改曝光的非 RAW 照片：直接字节级原样写入系统相册
-        if kind == .native && abs(look.exposure) < 0.005 && !isRaw {
-            save([fileData])
+        if kind == .native && !isMono && abs(look.exposure) < 0.005 && !isRaw {
+            save([fileData], isMono: false)
             return
         }
 
+        let seed = Float.random(in: 1...30000)
         photoQueue.async {
-            guard let (tex, headroom, hasHDR, props) = self.decodeToGPUTexture(fileData, isRawDNG: isRaw, renderer: r) else {
+            guard let (tex, headroom, hasHDR, sceneLin, props) = self.decodeToGPUTexture(fileData, isRawDNG: isRaw, forMonochrome: isMono, renderer: r) else {
                 self.finish("解码失败"); return
             }
-            let boost: Float = (hasHDR || kind == .native) ? 0.0 : 0.75
-            // R2：Metal 输出软膝上限与 CIToneMapHeadroom.sourceHeadroom 严格使用同一数值，杜绝 SDR 底图削顶与增益图峰值错配
-            let targetHeadroom: Float = hasHDR ? min(max(headroom, 1.5), 8.0) : (kind == .native ? 1.0 : 4.0)
-            guard let hdrCI = r.processPhotoZeroCopy(input: tex, look: look, clipLevel: headroom,
-                                                     neuralBoost: boost, edrHeadroom: targetHeadroom),
-                  let encoded = self.encodeAdaptiveHDRHEIC(hdrCI: hdrCI, sourceHeadroom: targetHeadroom, properties: props) else {
+            let boost: Float = (hasHDR || (kind == .native && !isMono)) ? 0.0 : 0.75
+            let targetHeadroom: Float = isMono ? 1.0 : (hasHDR ? min(max(headroom, 1.5), 8.0) : (kind == .native ? 1.0 : 3.5))
+            guard let hdrCI = r.processPhotoZeroCopy(input: tex, sceneLinearRaw: sceneLin, look: look,
+                                                     clipLevel: headroom, neuralBoost: boost,
+                                                     edrHeadroom: targetHeadroom, grainSeed: seed),
+                  let encoded = self.encodePhotoHEIC(hdrCI: hdrCI, sourceHeadroom: targetHeadroom, isMonochrome: isMono, properties: props) else {
                 self.finish("光学渲染失败"); return
             }
 
@@ -702,7 +760,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             if keepOriginal {
                 outputs.append(fileData)
             }
-            self.save(outputs)
+            self.save(outputs, isMono: isMono)
         }
     }
 }
