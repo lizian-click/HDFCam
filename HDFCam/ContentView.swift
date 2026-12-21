@@ -163,10 +163,24 @@ struct ParamPanel: View {
 
                     section("光学滤镜")
                     row("理光 HDF", $camera.look.hdf, 0...1.3) { hdfLabel($0) }
+                    row("HDF 宽光晕", $camera.look.hdfWide, 0...1) { $0 < 0.02 ? "关" : String(format: "%.2f", $0) }
                     row("天芬 黑丝绒", $camera.look.satin, 0...4) { gradeLabel($0) }
                     row("天芬 珠光", $camera.look.pearl, 0...4) { gradeLabel($0) }
                     row("天芬 微光", $camera.look.glimmer, 0...4) { gradeLabel($0) }
                     row("黑柔（对照）", $camera.look.bpm, 0...4) { gradeLabel($0) }
+
+                    section("GR IV 黑白")
+                    HStack {
+                        Text("影调").font(.footnote)
+                        Spacer()
+                        Picker("影调", selection: $camera.look.mono) {
+                            ForEach(MonoTone.allCases) { m in Text(m.name).tag(m) }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                    if camera.look.mono != .off {
+                        Toggle("内置红滤镜（天空变暗、肤色变亮）", isOn: $camera.look.redFilter).font(.footnote)
+                    }
 
                     section("胶片")
                     HStack {

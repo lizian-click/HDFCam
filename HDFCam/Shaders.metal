@@ -32,6 +32,9 @@ struct GPUParams {
     float shoulderKnee;   // 肩部起点
     float bw;             // 1 = 黑白
     float shortSide;      // 当前分辨率的短边像素
+    float mono;           // 1 = GR IV 黑白
+    float monoC, monoP, monoB, monoW;   // 黑白影调预设
+    float mw0, mw1, mw2, mw3, mw4, mw5; // 黑白传感器根多项式权重
     float pad0, pad1, pad2;
 };
 
@@ -195,6 +198,28 @@ static inline float filmCurve(float x) {
     return ys[6];
 }
 
+// 理光 GR IV Monochrome 引擎曲线（标准），由 8 组真机 DNG + 机内 JPEG 实测，输入为 sRGB 编码的线性信号
+constant float ENGINE_LUT[65] = { 0.00000, 0.00425, 0.00850, 0.01287, 0.01813, 0.02446, 0.03193, 0.04088, 0.05352, 0.06719, 0.08177, 0.09723, 0.11357, 0.13074, 0.14869, 0.16735, 0.18663, 0.20643, 0.22666, 0.24722, 0.26802, 0.28897, 0.30998, 0.33099, 0.35192, 0.37272, 0.39332, 0.41369, 0.43378, 0.45355, 0.47297, 0.49202, 0.51067, 0.52890, 0.54670, 0.56406, 0.58096, 0.59741, 0.61339, 0.62890, 0.64395, 0.65852, 0.67264, 0.68630, 0.69950, 0.71225, 0.72455, 0.73643, 0.74787, 0.75890, 0.76951, 0.77973, 0.78955, 0.79899, 0.80807, 0.81678, 0.82514, 0.83316, 0.84086, 0.84823, 0.85530, 0.90445, 0.94221, 0.97173, 1.00000 };
+
+static inline float engineCurve(float v) {
+    float x = clamp(v, 0.0, 1.0) * 64.0;
+    int i = min(int(x), 63);
+    return mix(ENGINE_LUT[i], ENGINE_LUT[i + 1], x - float(i));
+}
+
+static inline float srgbEnc1(float x) {
+    x = clamp(x, 0.0, 1.0);
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+// 理光 Image Control 影调：支点两侧的幂曲线
+static inline float monoTone(float v, constant GPUParams& p) {
+    float y;
+    if (v < p.monoP) y = p.monoP * pow(max(v, 0.0) / p.monoP, p.monoC);
+    else y = 1.0 - (1.0 - p.monoP) * pow(max(1.0 - v, 0.0) / (1.0 - p.monoP), p.monoC);
+    return p.monoB + (p.monoW - p.monoB) * y;
+}
+
 // 负片扫描的颗粒强度：暗部到中低调最强，高光最弱
 static inline float grainCurve(float y) {
     const float xs[8] = { 0.0, 0.02, 0.08, 0.18, 0.35, 0.60, 0.85, 1.0 };
@@ -259,15 +284,23 @@ kernel void compositeKernel(texture2d<float, access::read>   linHat [[texture(0)
     O *= float3(1.0 + 0.03 * p.wbWarm, 1.0, 1.0 - 0.04 * p.wbWarm);
     O = max(O, 0.0);
 
-    // 色彩保持的高光肩部（光晕区不被削成纯白）
-    float knee = p.shoulderKnee;
-    float m = max3(O);
-    if (m > knee) {
-        float r = 1.0 - knee;
-        O *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
+    float3 c;
+    if (p.mono > 0.5) {
+        // GR IV 黑白：单通道传感器（无拜耳，溢出即裁切）→ 引擎曲线 → 影调预设
+        float3 q = clamp(O, 0.0, 1.0);
+        float Lm = p.mw0 * q.r + p.mw1 * q.g + p.mw2 * q.b
+                 + p.mw3 * sqrt(q.r * q.g) + p.mw4 * sqrt(q.g * q.b) + p.mw5 * sqrt(q.r * q.b);
+        c = float3(saturate(monoTone(engineCurve(srgbEnc1(max(Lm, 0.0))), p)));
+    } else {
+        // 色彩保持的高光肩部（光晕区不被削成纯白）
+        float knee = p.shoulderKnee;
+        float m = max3(O);
+        if (m > knee) {
+            float r = 1.0 - knee;
+            O *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
+        }
+        c = linearToSrgb(O);
     }
-
-    float3 c = linearToSrgb(O);
 
     // 胶片曲线
     if (p.curveAmt > 0.001) {

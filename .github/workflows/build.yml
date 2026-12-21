@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -33,3 +36,14 @@ jobs:
         with:
           name: HDFCam-ipa
           path: HDFCam.ipa
+
+      - name: 发布到 Release（手机上可直接下载）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ipa-${GITHUB_REF_NAME//\//-}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+              --title "柔光机 IPA（$GITHUB_REF_NAME）" --notes "未签名 IPA，每次推送自动更新。用 AltStore / Sideloadly / 爱思助手 等自签安装。"
+          gh release upload "$TAG" HDFCam.ipa --clobber
+          gh release edit "$TAG" --notes "未签名 IPA，最近一次构建：${GITHUB_SHA::7}。用 AltStore / Sideloadly / 爱思助手 等自签安装。"

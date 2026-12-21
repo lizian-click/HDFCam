@@ -10,8 +10,16 @@ struct ZoomOption: Identifiable, Hashable {
 
 final class CameraManager: NSObject, ObservableObject {
     // 界面状态
-    @Published var look: Look = Presets.all[1].look { didSet { storeLook() } }
-    @Published var presetName: String = Presets.all[1].id
+    @Published var look: Look = CameraManager.savedPreset.look { didSet { storeLook() } }
+    @Published var presetName: String = CameraManager.savedPreset.id {
+        didSet { UserDefaults.standard.set(presetName, forKey: "presetName") }
+    }
+
+    /// 上次用的预设（默认 GR HDF）
+    static var savedPreset: Preset {
+        let id = UserDefaults.standard.string(forKey: "presetName")
+        return Presets.all.first { $0.id == id } ?? Presets.all[1]
+    }
     @Published var ev: Float = 0 { didSet { applyEV() } }
     @Published var zoomOptions: [ZoomOption] = []
     @Published var zoomLabel: String = "1"
@@ -35,7 +43,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var photoDims = CMVideoDimensions(width: 0, height: 0)
 
     private let lookLock = NSLock()
-    private var lookShared: Look = Presets.all[1].look
+    private var lookShared: Look = CameraManager.savedPreset.look
     private let ciContext = CIContext()
     private lazy var linearContext: CIContext = {
         let cs = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
